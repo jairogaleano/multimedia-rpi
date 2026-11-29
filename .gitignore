@@ -1,0 +1,18 @@
+# Archivos generados (binarios)
+sounds/*.mp3
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
