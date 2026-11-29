@@ -1,47 +1,41 @@
-# Proyecto Multimedia Unificado — Raspberry Pi 3B
-# Controla OLED SSD1306 + botones GPIO + MPD en un solo proceso.
-# Reemplaza: oled_unified.py + mpd-buttons.py + dos servicios systemd.
-
 oled:
   i2c_address: 0x3C
   width: 128
   height: 64
   i2c_bus: 1
-  baudrate: 400000
 
 gpio:
-  btn_black: 17      # pin 11 + GND pin 9
-  btn_white: 27      # pin 13 + GND pin 20
-  debounce: 0.15     # segundos
-  long_press: 1.0    # segundos para considerar pulsación larga (blanco)
-  min_press: 0.05    # segundos mínimos para considerar pulsación válida
-  both_window: 0.20  # ventana de coincidencia para "ambos juntos" (segundos)
-  poll_interval: 0.05 # segundos entre lecturas GPIO
+  btn_black: 17
+  btn_white: 27
+  debounce: 0.15
+  long_press: 1.0
+  min_press: 0.05
+  both_window: 0.20
+  poll_interval: 0.05
 
 mpd:
   host: localhost
   port: 6600
-  fifo: /tmp/mpd.fifo
   hcjb_url: "https://streamingecuador.net:8287/hcjb"
   favorite_artist: "Mägo de Oz"
+  library_path: "biblioteca"
 
 ui:
-  bars_seconds: 60               # segundos mostrando barras CAVA (1 minuto)
-  info_seconds_per_page: 4       # segundos por página de info
-  sleep_bars: 0.04               # 25 fps en modo barras (CAVA framerate=25)
-  sleep_info: 0.3                # segundos entre páginas de info
-  sleep_mpd_scroll: 0.08         # velocidad de scroll del título MPD
-  ttl_mpd: 2.0                   # caché de consulta MPD (segundos)
-  ttl_cpu: 1.0                   # caché de CPU (segundos)
-  check_mpd_interval: 5.0        # cada cuántos segundos chequear si MPD empezó/paró
+  bars_seconds: 60
+  info_seconds_per_page: 4
+  sleep_bars: 0.04
+  sleep_info: 0.30
+  sleep_mpd_scroll: 0.08
+  ttl_mpd: 2.0
+  check_mpd_interval: 5.0
+  ssd_mount_path: "/mnt/ssd-old"
 
 audio:
-  sounds_dir: /home/plex/Documentos/multimedia/sounds
-  tts_lang: es
-  mpg123: mpg123
+  sounds_dir: "/home/plex/Documentos/multimedia/sounds"
+  mpg123: "mpg123"
 
 cava:
-  config: /home/plex/.config/cava/config
+  config: "/home/plex/.config/cava/config"
   num_bars: 12
   ascii_max_range: 62
 

@@ -8,7 +8,7 @@ Requisitos en la Pi:
 
 Ejecución:
     python3 /home/plex/Documentos/multimedia/gen_sounds.py
-    python3 /home/plex/Documentos/multimedia/gen_sounds.py --force   # regenera todo
+    python3 /home/plex/Documentos/multimedia/gen_sounds.py --force
 """
 
 import sys

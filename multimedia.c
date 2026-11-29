@@ -1,0 +1,2201 @@
+/*
+ * Proyecto Multimedia Unificado — Raspberry Pi 3B (versión en C)
+ *
+ * Controla en un único proceso ligero (~2-4 MB RAM):
+ *   * Pantalla OLED SSD1306 por /dev/i2c-1 (128x64, 0x3C) con FreeType2
+ *   * Botones GPIO (negro 17, blanco 27) por /dev/gpiochip0 (<linux/gpio.h>)
+ *   * Cliente MPD por socket TCP directo (sin subprocesos mpc)
+ *   * Visualizador CAVA on-demand en hilo lector
+ *   * Sonidos TTS (mpg123) en cola secuencial no bloqueante
+ *
+ * Compilar en Raspberry Pi:
+ *   sudo apt install -y build-essential libfreetype-dev pkg-config
+ *   make
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <linux/gpio.h>
+#include <linux/i2c-dev.h>
+#include <math.h>
+#include <netdb.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#define MAX_BARS 64
+#define MAX_MENU_OPTS 8
+#define MAX_PATH_LEN 512
+#define MAX_STR_LEN 256
+#define SOUND_QUEUE_CAP 16
+#define SOUND_MAX_CLIPS 4
+
+/* ------------------------------------------------------------------------- */
+/* Utilidades de tiempo y log                                                */
+/* ------------------------------------------------------------------------- */
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void log_msg(const char *fmt, ...) {
+    time_t t = time(NULL);
+    struct tm tm_now;
+    localtime_r(&t, &tm_now);
+    printf("[%02d:%02d:%02d] ", tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    fflush(stdout);
+}
+
+static void sleep_sec(double sec) {
+    if (sec <= 0.0) return;
+    struct timespec req;
+    req.tv_sec = (time_t)sec;
+    req.tv_nsec = (long)((sec - (double)req.tv_sec) * 1e9);
+    if (req.tv_nsec < 0) req.tv_nsec = 0;
+    if (req.tv_nsec >= 1000000000L) {
+        req.tv_sec += 1;
+        req.tv_nsec -= 1000000000L;
+    }
+    nanosleep(&req, NULL);
+}
+
+static bool binary_exists(const char *name) {
+    if (!name || !*name) return false;
+    if (strchr(name, '/')) {
+        return access(name, X_OK) == 0;
+    }
+    const char *path_env = getenv("PATH");
+    if (!path_env) path_env = "/usr/local/bin:/usr/bin:/bin";
+    char *copy = strdup(path_env);
+    if (!copy) return false;
+    bool found = false;
+    char *saveptr = NULL;
+    for (char *dir = strtok_r(copy, ":", &saveptr); dir; dir = strtok_r(NULL, ":", &saveptr)) {
+        char full[MAX_PATH_LEN];
+        snprintf(full, sizeof(full), "%s/%s", *dir ? dir : ".", name);
+        if (access(full, X_OK) == 0) {
+            found = true;
+            break;
+        }
+    }
+    free(copy);
+    return found;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Configuración (compatible con config.yaml)                                */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    int oled_addr;
+    int oled_width;
+    int oled_height;
+    int oled_bus;
+
+    int gpio_black;
+    int gpio_white;
+    double gpio_debounce;
+    double gpio_long_press;
+    double gpio_min_press;
+    double gpio_both_window;
+    double gpio_poll_interval;
+
+    char mpd_host[128];
+    int mpd_port;
+    char mpd_hcjb_url[MAX_STR_LEN];
+    char mpd_favorite_artist[128];
+    char mpd_library_path[128];
+
+    int ui_bars_seconds;
+    int ui_info_seconds_per_page;
+    double ui_sleep_bars;
+    double ui_sleep_info;
+    double ui_sleep_mpd_scroll;
+    double ui_ttl_mpd;
+    double ui_check_mpd_interval;
+    char ui_ssd_mount_path[MAX_PATH_LEN];
+
+    char audio_sounds_dir[MAX_PATH_LEN];
+    char audio_mpg123[128];
+
+    char cava_config[MAX_PATH_LEN];
+    int cava_num_bars;
+    int cava_ascii_max;
+
+    char menu_options[MAX_MENU_OPTS][64];
+    int menu_count;
+} AppConfig;
+
+static char *trim_ws(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static void strip_quotes(char *s) {
+    size_t len = strlen(s);
+    if (len >= 2 && ((s[0] == '"' && s[len - 1] == '"') || (s[0] == '\'' && s[len - 1] == '\''))) {
+        memmove(s, s + 1, len - 2);
+        s[len - 2] = '\0';
+    }
+}
+
+static void strip_yaml_comment(char *s) {
+    bool in_sq = false, in_dq = false;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] == '\'' && !in_dq) in_sq = !in_sq;
+        else if (s[i] == '"' && !in_sq) in_dq = !in_dq;
+        else if (s[i] == '#' && !in_sq && !in_dq) {
+            if (i == 0 || isspace((unsigned char)s[i - 1])) {
+                s[i] = '\0';
+                break;
+            }
+        }
+    }
+}
+
+static void get_base_dir(char *out, size_t out_sz) {
+    char exe[MAX_PATH_LEN];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            *slash = '\0';
+            snprintf(out, out_sz, "%s", exe);
+            return;
+        }
+    }
+    snprintf(out, out_sz, ".");
+}
+
+static void config_init_defaults(AppConfig *cfg, const char *base_dir) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->oled_addr = 0x3C;
+    cfg->oled_width = 128;
+    cfg->oled_height = 64;
+    cfg->oled_bus = 1;
+
+    cfg->gpio_black = 17;
+    cfg->gpio_white = 27;
+    cfg->gpio_debounce = 0.15;
+    cfg->gpio_long_press = 1.0;
+    cfg->gpio_min_press = 0.05;
+    cfg->gpio_both_window = 0.20;
+    cfg->gpio_poll_interval = 0.05;
+
+    snprintf(cfg->mpd_host, sizeof(cfg->mpd_host), "localhost");
+    cfg->mpd_port = 6600;
+    snprintf(cfg->mpd_hcjb_url, sizeof(cfg->mpd_hcjb_url), "https://streamingecuador.net:8287/hcjb");
+    snprintf(cfg->mpd_favorite_artist, sizeof(cfg->mpd_favorite_artist), "Mägo de Oz");
+    snprintf(cfg->mpd_library_path, sizeof(cfg->mpd_library_path), "biblioteca");
+
+    cfg->ui_bars_seconds = 60;
+    cfg->ui_info_seconds_per_page = 4;
+    cfg->ui_sleep_bars = 0.04;
+    cfg->ui_sleep_info = 0.30;
+    cfg->ui_sleep_mpd_scroll = 0.08;
+    cfg->ui_ttl_mpd = 2.0;
+    cfg->ui_check_mpd_interval = 5.0;
+    snprintf(cfg->ui_ssd_mount_path, sizeof(cfg->ui_ssd_mount_path), "/mnt/ssd-old");
+
+    snprintf(cfg->audio_sounds_dir, sizeof(cfg->audio_sounds_dir), "%.490s/sounds", base_dir);
+    snprintf(cfg->audio_mpg123, sizeof(cfg->audio_mpg123), "mpg123");
+
+    snprintf(cfg->cava_config, sizeof(cfg->cava_config), "/home/plex/.config/cava/config");
+    cfg->cava_num_bars = 12;
+    cfg->cava_ascii_max = 62;
+
+    const char *def_opts[] = {"Radio HCJB", "Favoritos", "Aleatorio todo", "Volumen"};
+    cfg->menu_count = 4;
+    for (int i = 0; i < 4; i++) {
+        snprintf(cfg->menu_options[i], sizeof(cfg->menu_options[i]), "%s", def_opts[i]);
+    }
+}
+
+static void config_load_yaml(AppConfig *cfg, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+
+    char line[512];
+    char section[64] = "";
+    bool in_menu_list = false;
+
+    while (fgets(line, sizeof(line), f)) {
+        strip_yaml_comment(line);
+        int indent = 0;
+        while (line[indent] == ' ') indent++;
+        char *t = trim_ws(line);
+        if (*t == '\0') continue;
+
+        if (in_menu_list && t[0] == '-' && (t[1] == ' ' || t[1] == '\t')) {
+            char *item = trim_ws(t + 1);
+            strip_quotes(item);
+            if (cfg->menu_count < MAX_MENU_OPTS && *item) {
+                snprintf(cfg->menu_options[cfg->menu_count++], 64, "%s", item);
+            }
+            continue;
+        }
+
+        char *colon = strchr(t, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        char *key = trim_ws(t);
+        char *val = trim_ws(colon + 1);
+
+        if (indent == 0 && *val == '\0') {
+            snprintf(section, sizeof(section), "%s", key);
+            in_menu_list = false;
+            continue;
+        }
+
+        if (strcmp(section, "menu") == 0 && strcmp(key, "options") == 0) {
+            cfg->menu_count = 0;
+            if (*val == '[') {
+                char *p = val + 1;
+                char *end = strrchr(p, ']');
+                if (end) *end = '\0';
+                char *tok = strtok(p, ",");
+                while (tok && cfg->menu_count < MAX_MENU_OPTS) {
+                    char *it = trim_ws(tok);
+                    strip_quotes(it);
+                    if (*it) snprintf(cfg->menu_options[cfg->menu_count++], 64, "%s", it);
+                    tok = strtok(NULL, ",");
+                }
+                in_menu_list = false;
+            } else if (*val == '\0') {
+                in_menu_list = true;
+            }
+            continue;
+        }
+        in_menu_list = false;
+        strip_quotes(val);
+
+        if (strcmp(section, "oled") == 0) {
+            if (strcmp(key, "i2c_address") == 0) cfg->oled_addr = (int)strtol(val, NULL, 0);
+            else if (strcmp(key, "width") == 0) cfg->oled_width = atoi(val);
+            else if (strcmp(key, "height") == 0) cfg->oled_height = atoi(val);
+            else if (strcmp(key, "i2c_bus") == 0) cfg->oled_bus = atoi(val);
+        } else if (strcmp(section, "gpio") == 0) {
+            if (strcmp(key, "btn_black") == 0) cfg->gpio_black = atoi(val);
+            else if (strcmp(key, "btn_white") == 0) cfg->gpio_white = atoi(val);
+            else if (strcmp(key, "debounce") == 0) cfg->gpio_debounce = atof(val);
+            else if (strcmp(key, "long_press") == 0) cfg->gpio_long_press = atof(val);
+            else if (strcmp(key, "min_press") == 0) cfg->gpio_min_press = atof(val);
+            else if (strcmp(key, "both_window") == 0) cfg->gpio_both_window = atof(val);
+            else if (strcmp(key, "poll_interval") == 0) cfg->gpio_poll_interval = atof(val);
+        } else if (strcmp(section, "mpd") == 0) {
+            if (strcmp(key, "host") == 0) snprintf(cfg->mpd_host, sizeof(cfg->mpd_host), "%s", val);
+            else if (strcmp(key, "port") == 0) cfg->mpd_port = atoi(val);
+            else if (strcmp(key, "hcjb_url") == 0) snprintf(cfg->mpd_hcjb_url, sizeof(cfg->mpd_hcjb_url), "%s", val);
+            else if (strcmp(key, "favorite_artist") == 0) snprintf(cfg->mpd_favorite_artist, sizeof(cfg->mpd_favorite_artist), "%s", val);
+            else if (strcmp(key, "library_path") == 0) snprintf(cfg->mpd_library_path, sizeof(cfg->mpd_library_path), "%s", val);
+        } else if (strcmp(section, "ui") == 0) {
+            if (strcmp(key, "bars_seconds") == 0) cfg->ui_bars_seconds = atoi(val);
+            else if (strcmp(key, "info_seconds_per_page") == 0) cfg->ui_info_seconds_per_page = atoi(val);
+            else if (strcmp(key, "sleep_bars") == 0) cfg->ui_sleep_bars = atof(val);
+            else if (strcmp(key, "sleep_info") == 0) cfg->ui_sleep_info = atof(val);
+            else if (strcmp(key, "sleep_mpd_scroll") == 0) cfg->ui_sleep_mpd_scroll = atof(val);
+            else if (strcmp(key, "ttl_mpd") == 0) cfg->ui_ttl_mpd = atof(val);
+            else if (strcmp(key, "check_mpd_interval") == 0) cfg->ui_check_mpd_interval = atof(val);
+            else if (strcmp(key, "ssd_mount_path") == 0) snprintf(cfg->ui_ssd_mount_path, sizeof(cfg->ui_ssd_mount_path), "%s", val);
+        } else if (strcmp(section, "audio") == 0) {
+            if (strcmp(key, "sounds_dir") == 0) snprintf(cfg->audio_sounds_dir, sizeof(cfg->audio_sounds_dir), "%s", val);
+            else if (strcmp(key, "mpg123") == 0) snprintf(cfg->audio_mpg123, sizeof(cfg->audio_mpg123), "%s", val);
+        } else if (strcmp(section, "cava") == 0) {
+            if (strcmp(key, "config") == 0) snprintf(cfg->cava_config, sizeof(cfg->cava_config), "%s", val);
+            else if (strcmp(key, "num_bars") == 0) cfg->cava_num_bars = atoi(val);
+            else if (strcmp(key, "ascii_max_range") == 0) cfg->cava_ascii_max = atoi(val);
+        }
+    }
+    fclose(f);
+    if (cfg->cava_num_bars < 1) cfg->cava_num_bars = 12;
+    if (cfg->cava_num_bars > MAX_BARS) cfg->cava_num_bars = MAX_BARS;
+    if (cfg->menu_count == 0) {
+        snprintf(cfg->menu_options[0], 64, "Radio HCJB");
+        cfg->menu_count = 1;
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Pantalla OLED SSD1306 + FreeType2                                         */
+/* ------------------------------------------------------------------------- */
+typedef enum {
+    FONT_NORMAL = 0,
+    FONT_BOLD,
+    FONT_MEDIA,
+    FONT_IP,
+    FONT_GRANDE,
+    FONT_BOLD_MEDIA,
+    FONT_COUNT
+} FontId;
+
+typedef struct {
+    int i2c_fd;
+    int width;
+    int height;
+    int pages;
+    uint8_t fb[1024];
+    uint8_t last_fb[1024];
+    bool has_last_fb;
+    double override_until;
+
+    FT_Library ft;
+    FT_Face faces[FONT_COUNT];
+    bool ft_ok;
+
+    char mpd_scroll_text[MAX_STR_LEN];
+    int mpd_scroll_width;
+    int mpd_scroll_x;
+    double mpd_scroll_last;
+    bool mpd_scroll_done;
+    double mpd_scroll_done_time;
+} OLEDDisplay;
+
+static int ssd1306_cmd(int fd, uint8_t cmd) {
+    uint8_t pkt[2] = {0x00, cmd};
+    return (write(fd, pkt, 2) == 2) ? 0 : -1;
+}
+
+static int ssd1306_cmds(int fd, const uint8_t *cmds, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (ssd1306_cmd(fd, cmds[i]) < 0) return -1;
+    }
+    return 0;
+}
+
+static uint32_t utf8_next(const char **p) {
+    const unsigned char *s = (const unsigned char *)(*p);
+    if (!*s) return 0;
+    uint32_t cp;
+    if (s[0] < 0x80) {
+        cp = s[0];
+        *p += 1;
+    } else if ((s[0] & 0xE0) == 0xC0 && s[1]) {
+        cp = ((uint32_t)(s[0] & 0x1F) << 6) | (s[1] & 0x3F);
+        *p += 2;
+    } else if ((s[0] & 0xF0) == 0xE0 && s[1] && s[2]) {
+        cp = ((uint32_t)(s[0] & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+        *p += 3;
+    } else if ((s[0] & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
+        cp = ((uint32_t)(s[0] & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
+             ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+        *p += 4;
+    } else {
+        cp = '?';
+        *p += 1;
+    }
+    return cp;
+}
+
+static void oled_clear_fb(OLEDDisplay *d) {
+    memset(d->fb, 0, sizeof(d->fb));
+}
+
+static inline void oled_pixel(OLEDDisplay *d, int x, int y, bool on) {
+    if (x < 0 || x >= d->width || y < 0 || y >= d->height) return;
+    int idx = x + (y >> 3) * d->width;
+    uint8_t mask = (uint8_t)(1U << (y & 7));
+    if (on) d->fb[idx] |= mask;
+    else d->fb[idx] &= (uint8_t)~mask;
+}
+
+static void oled_fill_rect(OLEDDisplay *d, int x, int y, int w, int h, bool on) {
+    for (int yy = y; yy < y + h; yy++) {
+        for (int xx = x; xx < x + w; xx++) {
+            oled_pixel(d, xx, yy, on);
+        }
+    }
+}
+
+static void oled_draw_rect(OLEDDisplay *d, int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    for (int xx = x; xx < x + w; xx++) {
+        oled_pixel(d, xx, y, true);
+        oled_pixel(d, xx, y + h - 1, true);
+    }
+    for (int yy = y; yy < y + h; yy++) {
+        oled_pixel(d, x, yy, true);
+        oled_pixel(d, x + w - 1, yy, true);
+    }
+}
+
+static void oled_hline(OLEDDisplay *d, int x0, int x1, int y) {
+    for (int x = x0; x <= x1; x++) oled_pixel(d, x, y, true);
+}
+
+static void oled_fill_triangle(OLEDDisplay *d, int x0, int y0, int x1, int y1, int x2, int y2) {
+    int minx = x0 < x1 ? (x0 < x2 ? x0 : x2) : (x1 < x2 ? x1 : x2);
+    int maxx = x0 > x1 ? (x0 > x2 ? x0 : x2) : (x1 > x2 ? x1 : x2);
+    int miny = y0 < y1 ? (y0 < y2 ? y0 : y2) : (y1 < y2 ? y1 : y2);
+    int maxy = y0 > y1 ? (y0 > y2 ? y0 : y2) : (y1 > y2 ? y1 : y2);
+    for (int y = miny; y <= maxy; y++) {
+        for (int x = minx; x <= maxx; x++) {
+            int e0 = (x1 - x0) * (y - y0) - (y1 - y0) * (x - x0);
+            int e1 = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1);
+            int e2 = (x0 - x2) * (y - y2) - (y0 - y2) * (x - x2);
+            if ((e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0)) {
+                oled_pixel(d, x, y, true);
+            }
+        }
+    }
+}
+
+static void oled_draw_arc(OLEDDisplay *d, int cx, int cy, int r, double deg_start, double deg_end) {
+    const double pi = 3.14159265358979323846;
+    for (double deg = deg_start; deg <= deg_end; deg += 4.0) {
+        double rad = deg * pi / 180.0;
+        int x = cx + (int)lround((double)r * cos(rad));
+        int y = cy + (int)lround((double)r * sin(rad));
+        oled_pixel(d, x, y, true);
+    }
+}
+
+static const uint8_t FONT5X7[95][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, {0x00,0x00,0x5F,0x00,0x00}, {0x00,0x07,0x00,0x07,0x00},
+    {0x14,0x7F,0x14,0x7F,0x14}, {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62},
+    {0x36,0x49,0x55,0x22,0x50}, {0x00,0x05,0x03,0x00,0x00}, {0x00,0x1C,0x22,0x41,0x00},
+    {0x00,0x41,0x22,0x1C,0x00}, {0x14,0x08,0x3E,0x08,0x14}, {0x08,0x08,0x3E,0x08,0x08},
+    {0x00,0x50,0x30,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08}, {0x00,0x60,0x60,0x00,0x00},
+    {0x20,0x10,0x08,0x04,0x02}, {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00},
+    {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31}, {0x18,0x14,0x12,0x7F,0x10},
+    {0x27,0x45,0x45,0x45,0x39}, {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
+    {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E}, {0x00,0x36,0x36,0x00,0x00},
+    {0x00,0x56,0x36,0x00,0x00}, {0x08,0x14,0x22,0x41,0x00}, {0x14,0x14,0x14,0x14,0x14},
+    {0x00,0x41,0x22,0x14,0x08}, {0x02,0x01,0x51,0x09,0x06}, {0x32,0x49,0x79,0x41,0x3E},
+    {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x49,0x49,0x49,0x36}, {0x3E,0x41,0x41,0x41,0x22},
+    {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41}, {0x7F,0x09,0x09,0x09,0x01},
+    {0x3E,0x41,0x49,0x49,0x7A}, {0x7F,0x08,0x08,0x08,0x7F}, {0x00,0x41,0x7F,0x41,0x00},
+    {0x20,0x40,0x41,0x3F,0x01}, {0x7F,0x08,0x14,0x22,0x41}, {0x7F,0x40,0x40,0x40,0x40},
+    {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x3E,0x41,0x41,0x41,0x3E},
+    {0x7F,0x09,0x09,0x09,0x06}, {0x3E,0x41,0x51,0x21,0x5E}, {0x7F,0x09,0x19,0x29,0x46},
+    {0x46,0x49,0x49,0x49,0x31}, {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F},
+    {0x1F,0x20,0x40,0x20,0x1F}, {0x3F,0x40,0x38,0x40,0x3F}, {0x63,0x14,0x08,0x14,0x63},
+    {0x07,0x08,0x70,0x08,0x07}, {0x61,0x51,0x49,0x45,0x43}, {0x00,0x7F,0x41,0x41,0x00},
+    {0x02,0x04,0x08,0x10,0x20}, {0x00,0x41,0x41,0x7F,0x00}, {0x04,0x02,0x01,0x02,0x04},
+    {0x40,0x40,0x40,0x40,0x40}, {0x00,0x01,0x02,0x04,0x00}, {0x20,0x54,0x54,0x54,0x78},
+    {0x7F,0x48,0x44,0x44,0x38}, {0x38,0x44,0x44,0x44,0x20}, {0x38,0x44,0x44,0x48,0x7F},
+    {0x38,0x54,0x54,0x54,0x18}, {0x08,0x7E,0x09,0x01,0x02}, {0x0C,0x52,0x52,0x52,0x3E},
+    {0x7F,0x08,0x04,0x04,0x78}, {0x00,0x44,0x7D,0x40,0x00}, {0x20,0x40,0x44,0x3D,0x00},
+    {0x7F,0x10,0x28,0x44,0x00}, {0x00,0x41,0x7F,0x40,0x00}, {0x7C,0x04,0x18,0x04,0x78},
+    {0x7C,0x08,0x04,0x04,0x78}, {0x38,0x44,0x44,0x44,0x38}, {0x7C,0x14,0x14,0x14,0x08},
+    {0x08,0x14,0x14,0x18,0x7C}, {0x7C,0x08,0x04,0x04,0x08}, {0x48,0x54,0x54,0x54,0x20},
+    {0x04,0x3F,0x44,0x40,0x20}, {0x3C,0x40,0x40,0x20,0x7C}, {0x1C,0x20,0x40,0x20,0x1C},
+    {0x3C,0x40,0x30,0x40,0x3C}, {0x44,0x28,0x10,0x28,0x44}, {0x0C,0x50,0x50,0x50,0x3C},
+    {0x44,0x64,0x54,0x4C,0x44}, {0x00,0x08,0x36,0x41,0x00}, {0x00,0x00,0x7F,0x00,0x00},
+    {0x00,0x41,0x36,0x08,0x00}, {0x08,0x04,0x08,0x10,0x08}
+};
+
+static int fallback_font_scale(FontId fid) {
+    return (fid == FONT_GRANDE || fid == FONT_IP) ? 2 : 1;
+}
+
+static int oled_text_width(OLEDDisplay *d, FontId fid, const char *text) {
+    if (!d->ft_ok || !d->faces[fid]) {
+        int scale = fallback_font_scale(fid);
+        int chars = 0;
+        const char *p = text;
+        while (*p) {
+            utf8_next(&p);
+            chars++;
+        }
+        return chars * 6 * scale;
+    }
+    FT_Face face = d->faces[fid];
+    int width = 0;
+    const char *p = text;
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) == 0) {
+            width += (int)(face->glyph->advance.x >> 6);
+        }
+    }
+    return width;
+}
+
+static void oled_draw_text_fallback(OLEDDisplay *d, FontId fid, int x, int y, const char *text) {
+    int scale = fallback_font_scale(fid);
+    int pen_x = x;
+    const char *p = text;
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        if (cp < 32 || cp > 126) cp = '?';
+        const uint8_t *glyph = FONT5X7[cp - 32];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = glyph[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (1U << row)) {
+                    oled_fill_rect(d, pen_x + col * scale, y + row * scale, scale, scale, true);
+                }
+            }
+        }
+        pen_x += 6 * scale;
+    }
+}
+
+static void oled_draw_text(OLEDDisplay *d, FontId fid, int x, int y, const char *text) {
+    if (!d->ft_ok || !d->faces[fid]) {
+        oled_draw_text_fallback(d, fid, x, y, text);
+        return;
+    }
+    FT_Face face = d->faces[fid];
+    int ascender = (int)(face->size->metrics.ascender >> 6);
+    int baseline_y = y + ascender;
+    int pen_x = x;
+    const char *p = text;
+
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) continue;
+        FT_GlyphSlot g = face->glyph;
+        FT_Bitmap *bm = &g->bitmap;
+        int gx = pen_x + g->bitmap_left;
+        int gy = baseline_y - g->bitmap_top;
+
+        if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
+            for (int r = 0; r < (int)bm->rows; r++) {
+                for (int c = 0; c < (int)bm->width; c++) {
+                    if (bm->buffer[r * bm->pitch + c] >= 110) {
+                        oled_pixel(d, gx + c, gy + r, true);
+                    }
+                }
+            }
+        } else if (bm->pixel_mode == FT_PIXEL_MODE_MONO) {
+            for (int r = 0; r < (int)bm->rows; r++) {
+                for (int c = 0; c < (int)bm->width; c++) {
+                    uint8_t byte = bm->buffer[r * bm->pitch + (c >> 3)];
+                    if (byte & (0x80 >> (c & 7))) {
+                        oled_pixel(d, gx + c, gy + r, true);
+                    }
+                }
+            }
+        }
+        pen_x += (int)(g->advance.x >> 6);
+    }
+}
+
+static void oled_truncate(OLEDDisplay *d, FontId fid, const char *src, char *dst, size_t dst_sz, int max_w) {
+    snprintf(dst, dst_sz, "%s", src);
+    if (oled_text_width(d, fid, dst) <= max_w) return;
+
+    size_t len = strlen(dst);
+    while (len > 0) {
+        do {
+            len--;
+        } while (len > 0 && ((unsigned char)dst[len] & 0xC0) == 0x80);
+        dst[len] = '\0';
+        char tmp[MAX_STR_LEN + 4];
+        snprintf(tmp, sizeof(tmp), "%.250s...", dst);
+        if (oled_text_width(d, fid, tmp) <= max_w) {
+            snprintf(dst, dst_sz, "%.255s", tmp);
+            return;
+        }
+    }
+    dst[0] = '\0';
+}
+
+static void oled_flush(OLEDDisplay *d, bool force) {
+    if (d->i2c_fd < 0) return;
+    if (!force && d->has_last_fb && memcmp(d->fb, d->last_fb, sizeof(d->fb)) == 0) {
+        return;
+    }
+    const uint8_t addr_cmds[] = {0x21, 0x00, 0x7F, 0x22, 0x00, 0x07};
+    if (ssd1306_cmds(d->i2c_fd, addr_cmds, sizeof(addr_cmds)) < 0) return;
+
+    uint8_t pkt[129];
+    pkt[0] = 0x40;
+    for (int page = 0; page < 8; page++) {
+        memcpy(pkt + 1, d->fb + page * 128, 128);
+        if (write(d->i2c_fd, pkt, sizeof(pkt)) != (ssize_t)sizeof(pkt)) {
+            return;
+        }
+    }
+    memcpy(d->last_fb, d->fb, sizeof(d->fb));
+    d->has_last_fb = true;
+}
+
+static void oled_init(OLEDDisplay *d, const AppConfig *cfg) {
+    memset(d, 0, sizeof(*d));
+    d->i2c_fd = -1;
+    d->width = cfg->oled_width;
+    d->height = cfg->oled_height;
+    d->pages = cfg->oled_height / 8;
+
+    char dev[32];
+    snprintf(dev, sizeof(dev), "/dev/i2c-%d", cfg->oled_bus);
+    d->i2c_fd = open(dev, O_RDWR);
+    if (d->i2c_fd < 0) {
+        log_msg("WARN: no se pudo abrir %s: %s%s (modo sin OLED)", dev, strerror(errno),
+                errno == EACCES ? " [revisa grupo 'i2c']" : "");
+    } else if (ioctl(d->i2c_fd, I2C_SLAVE, cfg->oled_addr) < 0) {
+        log_msg("WARN: ioctl I2C_SLAVE 0x%02X falló: %s", cfg->oled_addr, strerror(errno));
+        close(d->i2c_fd);
+        d->i2c_fd = -1;
+    } else {
+        const uint8_t init_seq[] = {
+            0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
+            0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x12,
+            0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6,
+            0x2E, 0xAF
+        };
+        if (ssd1306_cmds(d->i2c_fd, init_seq, sizeof(init_seq)) < 0) {
+            log_msg("ERROR inicializando OLED SSD1306");
+            close(d->i2c_fd);
+            d->i2c_fd = -1;
+        } else {
+            oled_clear_fb(d);
+            oled_flush(d, true);
+            log_msg("OLED SSD1306 inicializado en 0x%02X (%s)", cfg->oled_addr, dev);
+        }
+    }
+
+    if (FT_Init_FreeType(&d->ft) == 0) {
+        const char *normal_candidates[] = {
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            NULL
+        };
+        const char *bold_candidates[] = {
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+            NULL
+        };
+        const char *normal_ttf = NULL;
+        const char *bold_ttf = NULL;
+        for (int i = 0; normal_candidates[i]; i++) {
+            if (access(normal_candidates[i], R_OK) == 0) {
+                normal_ttf = normal_candidates[i];
+                break;
+            }
+        }
+        for (int i = 0; bold_candidates[i]; i++) {
+            if (access(bold_candidates[i], R_OK) == 0) {
+                bold_ttf = bold_candidates[i];
+                break;
+            }
+        }
+        if (!bold_ttf) bold_ttf = normal_ttf;
+
+        struct { FontId id; const char *path; FT_UInt px; } specs[FONT_COUNT] = {
+            {FONT_NORMAL, normal_ttf, 11},
+            {FONT_BOLD, bold_ttf, 12},
+            {FONT_MEDIA, normal_ttf, 15},
+            {FONT_IP, bold_ttf, 16},
+            {FONT_GRANDE, bold_ttf, 24},
+            {FONT_BOLD_MEDIA, bold_ttf, 15},
+        };
+        d->ft_ok = (normal_ttf != NULL || bold_ttf != NULL);
+        if (!d->ft_ok) {
+            log_msg("WARN: fuentes TrueType no encontradas; usando fuente bitmap integrada 5x7");
+            FT_Done_FreeType(d->ft);
+            d->ft = NULL;
+        } else {
+            for (int i = 0; i < FONT_COUNT; i++) {
+                if (specs[i].path && FT_New_Face(d->ft, specs[i].path, 0, &d->faces[specs[i].id]) == 0) {
+                    FT_Set_Pixel_Sizes(d->faces[specs[i].id], 0, specs[i].px);
+                } else {
+                    d->faces[specs[i].id] = NULL;
+                }
+            }
+        }
+    } else {
+        log_msg("WARN: FreeType2 no inicializó; usando fuente bitmap integrada 5x7");
+    }
+}
+
+static void oled_shutdown(OLEDDisplay *d) {
+    if (d->i2c_fd >= 0) {
+        oled_clear_fb(d);
+        oled_flush(d, true);
+        ssd1306_cmd(d->i2c_fd, 0xAE);
+        close(d->i2c_fd);
+        d->i2c_fd = -1;
+    }
+    if (d->ft_ok) {
+        for (int i = 0; i < FONT_COUNT; i++) {
+            if (d->faces[i]) FT_Done_Face(d->faces[i]);
+        }
+        FT_Done_FreeType(d->ft);
+        d->ft_ok = false;
+    }
+}
+
+static void oled_draw_icon(OLEDDisplay *d, const char *tipo, int cx, int cy, int size) {
+    int h = size / 2;
+    if (strcmp(tipo, "play") == 0) {
+        oled_fill_triangle(d, cx - h + 2, cy - h, cx - h + 2, cy + h, cx + h, cy);
+    } else if (strcmp(tipo, "pausa") == 0) {
+        int w = (size / 4 > 3) ? (size / 4) : 3;
+        oled_fill_rect(d, cx - h + 1, cy - h, w, size + 1, true);
+        oled_fill_rect(d, cx + h - w, cy - h, w, size + 1, true);
+    } else if (strcmp(tipo, "siguiente") == 0) {
+        oled_fill_triangle(d, cx - h, cy - h + 1, cx - h, cy + h - 1, cx, cy);
+        oled_fill_triangle(d, cx, cy - h + 1, cx, cy + h - 1, cx + h, cy);
+    } else if (strcmp(tipo, "anterior") == 0) {
+        oled_fill_triangle(d, cx, cy - h + 1, cx, cy + h - 1, cx - h, cy);
+        oled_fill_triangle(d, cx + h, cy - h + 1, cx + h, cy + h - 1, cx, cy);
+    } else if (strcmp(tipo, "menu") == 0) {
+        for (int dy = -4; dy <= 4; dy += 4) {
+            oled_fill_rect(d, cx - h, cy + dy - 1, size + 1, 3, true);
+        }
+    } else if (strcmp(tipo, "volumen") == 0) {
+        oled_fill_rect(d, cx - h, cy - 3, h - 1, 7, true);
+        oled_fill_triangle(d, cx - 2, cy - 3, cx + 3, cy - h, cx + 3, cy + h);
+        oled_fill_triangle(d, cx - 2, cy - 3, cx + 3, cy + h, cx - 2, cy + 3);
+        oled_draw_arc(d, cx + 2, cy, 5, -55.0, 55.0);
+        oled_draw_arc(d, cx + 2, cy, 9, -55.0, 55.0);
+    } else if (strcmp(tipo, "cargando") == 0) {
+        oled_draw_arc(d, cx, cy, h, 30.0, 310.0);
+        oled_fill_triangle(d, cx + h - 3, cy - 3, cx + h + 2, cy - 1, cx + h - 1, cy + 3);
+    } else if (strcmp(tipo, "opcion") == 0) {
+        oled_fill_triangle(d, cx, cy - h, cx + h, cy, cx - h, cy);
+        oled_fill_triangle(d, cx, cy + h, cx + h, cy, cx - h, cy);
+    } else if (strcmp(tipo, "stop") == 0) {
+        oled_fill_rect(d, cx - h + 2, cy - h + 2, size - 3, size - 3, true);
+    }
+}
+
+static void oled_show_override(OLEDDisplay *d, const char *tipo, const char *texto, double duracion, bool persistente) {
+    d->override_until = persistente ? 1e18 : (now_sec() + duracion);
+    if (d->i2c_fd < 0) return;
+
+    oled_clear_fb(d);
+    oled_draw_icon(d, tipo, d->width / 2, 18, 16);
+
+    FontId fid = FONT_BOLD_MEDIA;
+    if (oled_text_width(d, fid, texto) > d->width - 8) fid = FONT_BOLD;
+    if (oled_text_width(d, fid, texto) > d->width - 8) fid = FONT_NORMAL;
+
+    char fit[MAX_STR_LEN];
+    oled_truncate(d, fid, texto, fit, sizeof(fit), d->width - 6);
+    int w = oled_text_width(d, fid, fit);
+    int x = (d->width - w) / 2;
+    if (x < 0) x = 0;
+    oled_draw_text(d, fid, x, 36, fit);
+    oled_flush(d, false);
+}
+
+static void oled_header(OLEDDisplay *d, const char *titulo) {
+    oled_draw_text(d, FONT_BOLD, 0, 0, titulo);
+    oled_hline(d, 0, d->width - 1, 14);
+}
+
+static void oled_progress_bar(OLEDDisplay *d, int x, int y, int w, int h, double pct) {
+    if (pct < 0.0) pct = 0.0;
+    if (pct > 100.0) pct = 100.0;
+    oled_draw_rect(d, x, y, w + 1, h + 1);
+    int fill = (int)((double)(w - 2) * pct / 100.0);
+    if (fill > 0) {
+        oled_fill_rect(d, x + 1, y + 1, fill, h - 1, true);
+    }
+}
+
+static void oled_draw_bars(OLEDDisplay *d, const int *bars, int num_bars, int ascii_max) {
+    if (d->i2c_fd < 0) return;
+    oled_clear_fb(d);
+    if (num_bars < 1) num_bars = 1;
+    if (ascii_max < 1) ascii_max = 62;
+    int gap = 2;
+    int bar_w = (d->width - 10 - (num_bars - 1) * gap) / num_bars;
+    if (bar_w < 2) bar_w = 2;
+    int total_w = num_bars * bar_w + (num_bars - 1) * gap;
+    int x_start = (d->width - total_w) / 2;
+    if (x_start < 0) x_start = 0;
+
+    for (int i = 0; i < num_bars; i++) {
+        int x = x_start + i * (bar_w + gap);
+        int h = (int)lround((double)bars[i] * (double)d->height / (double)ascii_max);
+        if (h < 0) h = 0;
+        if (h > d->height) h = d->height;
+        if (h > 0) {
+            oled_fill_rect(d, x, d->height - h, bar_w, h, true);
+        }
+    }
+    oled_flush(d, false);
+}
+
+/* ------------------------------------------------------------------------- */
+/* MPD (cliente TCP directo)                                                 */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    char host[128];
+    int port;
+    char hcjb_url[MAX_STR_LEN];
+    char favorite_artist[128];
+    char library_path[128];
+    double cache_ttl;
+
+    pthread_mutex_t lock;
+    double cache_ts;
+    char cached_title[MAX_STR_LEN];
+    char cached_artist[MAX_STR_LEN];
+    char cached_icon[16];
+    bool cached_playing;
+} MPDController;
+
+static void mpd_init(MPDController *m, const AppConfig *cfg) {
+    memset(m, 0, sizeof(*m));
+    snprintf(m->host, sizeof(m->host), "%s", cfg->mpd_host);
+    m->port = cfg->mpd_port;
+    snprintf(m->hcjb_url, sizeof(m->hcjb_url), "%s", cfg->mpd_hcjb_url);
+    snprintf(m->favorite_artist, sizeof(m->favorite_artist), "%s", cfg->mpd_favorite_artist);
+    snprintf(m->library_path, sizeof(m->library_path), "%s", cfg->mpd_library_path);
+    m->cache_ttl = cfg->ui_ttl_mpd;
+    snprintf(m->cached_icon, sizeof(m->cached_icon), "stop");
+    pthread_mutex_init(&m->lock, NULL);
+}
+
+static void mpd_quote(const char *src, char *dst, size_t dst_sz) {
+    size_t j = 0;
+    if (j + 1 < dst_sz) dst[j++] = '"';
+    for (size_t i = 0; src[i] && j + 3 < dst_sz; i++) {
+        if (src[i] == '"' || src[i] == '\\') dst[j++] = '\\';
+        dst[j++] = src[i];
+    }
+    if (j + 1 < dst_sz) dst[j++] = '"';
+    dst[j] = '\0';
+}
+
+static int mpd_connect_sock(const char *host, int port) {
+    struct addrinfo hints, *res = NULL, *rp;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%d", port);
+
+    if (getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
+
+    int fd = -1;
+    for (rp = res; rp != NULL; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv = {.tv_sec = 3, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+typedef struct {
+    char state[16];
+    int volume;
+    bool has_volume;
+    char artist[MAX_STR_LEN];
+    char title[MAX_STR_LEN];
+    char name[MAX_STR_LEN];
+    char file[MAX_PATH_LEN];
+} MPDResponse;
+
+static bool mpd_send_cmds(MPDController *m, const char **cmds, int ncmds, MPDResponse *out) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->volume = -1;
+    }
+    pthread_mutex_lock(&m->lock);
+
+    int fd = mpd_connect_sock(m->host, m->port);
+    if (fd < 0) {
+        pthread_mutex_unlock(&m->lock);
+        return false;
+    }
+
+    FILE *fp = fdopen(fd, "r+");
+    if (!fp) {
+        close(fd);
+        pthread_mutex_unlock(&m->lock);
+        return false;
+    }
+
+    char line[1024];
+    bool ok = false;
+    if (fgets(line, sizeof(line), fp) && strncmp(line, "OK", 2) == 0) {
+        if (ncmds > 1) {
+            fprintf(fp, "command_list_begin\n");
+            for (int i = 0; i < ncmds; i++) fprintf(fp, "%s\n", cmds[i]);
+            fprintf(fp, "command_list_end\n");
+        } else {
+            fprintf(fp, "%s\n", cmds[0]);
+        }
+        fflush(fp);
+
+        while (fgets(line, sizeof(line), fp)) {
+            size_t l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+            if (strcmp(line, "OK") == 0) {
+                ok = true;
+                break;
+            }
+            if (strncmp(line, "ACK", 3) == 0) {
+                log_msg("MPD ACK: %s", line);
+                break;
+            }
+            if (!out) continue;
+            char *sep = strstr(line, ": ");
+            if (!sep) continue;
+            *sep = '\0';
+            const char *k = line;
+            const char *v = sep + 2;
+            if (strcmp(k, "state") == 0) snprintf(out->state, sizeof(out->state), "%s", v);
+            else if (strcmp(k, "volume") == 0) {
+                out->volume = atoi(v);
+                out->has_volume = true;
+            } else if (strcmp(k, "Artist") == 0) snprintf(out->artist, sizeof(out->artist), "%s", v);
+            else if (strcmp(k, "Title") == 0) snprintf(out->title, sizeof(out->title), "%s", v);
+            else if (strcmp(k, "Name") == 0) snprintf(out->name, sizeof(out->name), "%s", v);
+            else if (strcmp(k, "file") == 0) snprintf(out->file, sizeof(out->file), "%s", v);
+        }
+        fprintf(fp, "close\n");
+        fflush(fp);
+    }
+
+    fclose(fp);
+    pthread_mutex_unlock(&m->lock);
+    return ok;
+}
+
+static void mpd_invalidate(MPDController *m) {
+    pthread_mutex_lock(&m->lock);
+    m->cache_ts = 0.0;
+    pthread_mutex_unlock(&m->lock);
+}
+
+static bool mpd_get_state(MPDController *m, bool force, char *title, size_t tsz,
+                          char *artist, size_t asz, char *icon, size_t isz) {
+    double now = now_sec();
+    pthread_mutex_lock(&m->lock);
+    if (!force && (now - m->cache_ts) < m->cache_ttl) {
+        if (title) snprintf(title, tsz, "%s", m->cached_title);
+        if (artist) snprintf(artist, asz, "%s", m->cached_artist);
+        if (icon) snprintf(icon, isz, "%s", m->cached_icon);
+        bool playing = m->cached_playing;
+        pthread_mutex_unlock(&m->lock);
+        return playing;
+    }
+    pthread_mutex_unlock(&m->lock);
+
+    const char *cmds[2] = {"status", "currentsong"};
+    MPDResponse resp;
+    bool ok = mpd_send_cmds(m, cmds, 2, &resp);
+
+    char out_title[MAX_STR_LEN] = "";
+    char out_artist[MAX_STR_LEN] = "";
+    char out_icon[16] = "stop";
+    bool playing = false;
+
+    if (ok && (strcmp(resp.state, "play") == 0 || strcmp(resp.state, "pause") == 0)) {
+        if (strcmp(resp.state, "play") == 0) {
+            snprintf(out_icon, sizeof(out_icon), "play");
+            playing = true;
+        } else {
+            snprintf(out_icon, sizeof(out_icon), "pausa");
+        }
+        snprintf(out_artist, sizeof(out_artist), "%s", resp.artist[0] ? resp.artist : resp.name);
+        if (resp.title[0]) {
+            snprintf(out_title, sizeof(out_title), "%s", resp.title);
+        } else if (resp.file[0]) {
+            if (strncmp(resp.file, "http://", 7) == 0 || strncmp(resp.file, "https://", 8) == 0) {
+                snprintf(out_title, sizeof(out_title), "%.255s", resp.name[0] ? resp.name : resp.file);
+            } else {
+                const char *base = strrchr(resp.file, '/');
+                base = base ? base + 1 : resp.file;
+                snprintf(out_title, sizeof(out_title), "%.255s", base);
+                char *dot = strrchr(out_title, '.');
+                if (dot) *dot = '\0';
+            }
+        }
+    }
+
+    pthread_mutex_lock(&m->lock);
+    m->cache_ts = now;
+    snprintf(m->cached_title, sizeof(m->cached_title), "%s", out_title);
+    snprintf(m->cached_artist, sizeof(m->cached_artist), "%s", out_artist);
+    snprintf(m->cached_icon, sizeof(m->cached_icon), "%s", out_icon);
+    m->cached_playing = playing;
+    pthread_mutex_unlock(&m->lock);
+
+    if (title) snprintf(title, tsz, "%s", out_title);
+    if (artist) snprintf(artist, asz, "%s", out_artist);
+    if (icon) snprintf(icon, isz, "%s", out_icon);
+    return playing;
+}
+
+static bool mpd_is_playing(MPDController *m, bool force) {
+    return mpd_get_state(m, force, NULL, 0, NULL, 0, NULL, 0);
+}
+
+static bool mpd_toggle(MPDController *m) {
+    const char *st_cmd[1] = {"status"};
+    MPDResponse resp;
+    if (!mpd_send_cmds(m, st_cmd, 1, &resp)) return false;
+
+    bool playing = false;
+    if (strcmp(resp.state, "play") == 0) {
+        const char *c[1] = {"pause 1"};
+        mpd_send_cmds(m, c, 1, NULL);
+        playing = false;
+    } else if (strcmp(resp.state, "pause") == 0) {
+        const char *c[1] = {"pause 0"};
+        mpd_send_cmds(m, c, 1, NULL);
+        playing = true;
+    } else {
+        const char *c[1] = {"play"};
+        mpd_send_cmds(m, c, 1, NULL);
+        if (mpd_send_cmds(m, st_cmd, 1, &resp)) {
+            playing = (strcmp(resp.state, "play") == 0);
+        }
+    }
+    mpd_invalidate(m);
+    return playing;
+}
+
+static void mpd_simple_cmd(MPDController *m, const char *cmd) {
+    const char *c[1] = {cmd};
+    mpd_send_cmds(m, c, 1, NULL);
+    mpd_invalidate(m);
+}
+
+static int mpd_volume_delta(MPDController *m, int delta) {
+    const char *st_cmd[1] = {"status"};
+    MPDResponse resp;
+    if (!mpd_send_cmds(m, st_cmd, 1, &resp) || !resp.has_volume || resp.volume < 0) {
+        return -1;
+    }
+    int nv = resp.volume + delta;
+    if (nv < 0) nv = 0;
+    if (nv > 100) nv = 100;
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "setvol %d", nv);
+    const char *c[1] = {cmd};
+    mpd_send_cmds(m, c, 1, NULL);
+    return nv;
+}
+
+static void mpd_clear_add_url(MPDController *m, const char *url) {
+    char q[MAX_STR_LEN + 32], add_cmd[MAX_STR_LEN + 48];
+    mpd_quote(url, q, sizeof(q));
+    snprintf(add_cmd, sizeof(add_cmd), "add %s", q);
+    const char *cmds[3] = {"clear", add_cmd, "play"};
+    mpd_send_cmds(m, cmds, 3, NULL);
+    mpd_invalidate(m);
+}
+
+static void mpd_findadd_artist(MPDController *m, const char *artist) {
+    char q[160], cmd[192];
+    mpd_quote(artist, q, sizeof(q));
+    snprintf(cmd, sizeof(cmd), "findadd artist %s", q);
+    const char *cmds[4] = {"clear", cmd, "random 1", "play"};
+    mpd_send_cmds(m, cmds, 4, NULL);
+    mpd_invalidate(m);
+}
+
+static void mpd_add_random_library(MPDController *m) {
+    char q[160], cmd[192];
+    mpd_quote(m->library_path, q, sizeof(q));
+    snprintf(cmd, sizeof(cmd), "add %s", q);
+    const char *cmds[4] = {"clear", cmd, "random 1", "play"};
+    mpd_send_cmds(m, cmds, 4, NULL);
+    mpd_invalidate(m);
+}
+
+/* ------------------------------------------------------------------------- */
+/* CAVA (visualizador on-demand)                                             */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    char config_path[MAX_PATH_LEN];
+    int num_bars;
+    int latest_bars[MAX_BARS];
+    pid_t pid;
+    int pipe_fd;
+    bool running;
+    bool available;
+    double last_start_ts;
+    double retry_after;
+    int fail_streak;
+    pthread_t thread;
+    bool thread_started;
+    pthread_mutex_t lock;
+} CAVAManager;
+
+static void cava_init(CAVAManager *c, const AppConfig *cfg) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->config_path, sizeof(c->config_path), "%s", cfg->cava_config);
+    c->num_bars = cfg->cava_num_bars;
+    c->pid = -1;
+    c->pipe_fd = -1;
+    pthread_mutex_init(&c->lock, NULL);
+
+    bool has_bin = binary_exists("cava");
+    bool has_cfg = (access(c->config_path, R_OK) == 0);
+    c->available = has_bin && has_cfg;
+    if (!has_bin) {
+        log_msg("WARN: binario 'cava' no encontrado en PATH; visualizador deshabilitado");
+    } else if (!has_cfg) {
+        log_msg("WARN: config CAVA no encontrada en '%s'; visualizador deshabilitado", c->config_path);
+    }
+}
+
+static void *cava_reader_thread(void *arg) {
+    CAVAManager *c = (CAVAManager *)arg;
+    FILE *fp = fdopen(c->pipe_fd, "r");
+    if (!fp) return NULL;
+
+    char line[1024];
+    int parsed[MAX_BARS];
+    while (c->running && fgets(line, sizeof(line), fp)) {
+        int count = 0;
+        char *p = line;
+        while (*p && count < c->num_bars) {
+            while (*p && (*p == ' ' || *p == ';' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+            if (!*p) break;
+            char *end = NULL;
+            long val = strtol(p, &end, 10);
+            if (end == p) break;
+            parsed[count++] = (int)val;
+            p = end;
+        }
+        if (count == c->num_bars) {
+            pthread_mutex_lock(&c->lock);
+            memcpy(c->latest_bars, parsed, (size_t)c->num_bars * sizeof(int));
+            pthread_mutex_unlock(&c->lock);
+        }
+    }
+    fclose(fp);
+    return NULL;
+}
+
+static void cava_start(CAVAManager *c) {
+    if (!c->available || c->running) return;
+    double now = now_sec();
+    if (now < c->retry_after) return;
+
+    pthread_mutex_lock(&c->lock);
+    memset(c->latest_bars, 0, sizeof(c->latest_bars));
+    pthread_mutex_unlock(&c->lock);
+
+    int fds[2];
+    if (pipe(fds) < 0) {
+        log_msg("ERROR pipe CAVA: %s", strerror(errno));
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        log_msg("ERROR fork CAVA: %s", strerror(errno));
+        return;
+    }
+
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(fds[0]);
+        close(fds[1]);
+        char *argv[] = {"cava", "-p", c->config_path, NULL};
+        execvp("cava", argv);
+        _exit(127);
+    }
+
+    close(fds[1]);
+    c->pid = pid;
+    c->pipe_fd = fds[0];
+    c->running = true;
+    c->last_start_ts = now;
+    if (pthread_create(&c->thread, NULL, cava_reader_thread, c) == 0) {
+        c->thread_started = true;
+    } else {
+        c->running = false;
+        close(c->pipe_fd);
+        c->pipe_fd = -1;
+        kill(c->pid, SIGTERM);
+        waitpid(c->pid, NULL, 0);
+        c->pid = -1;
+    }
+}
+
+static void cava_stop(CAVAManager *c) {
+    if (!c->running && c->pid < 0) return;
+    c->running = false;
+    if (c->pid > 0) {
+        kill(c->pid, SIGTERM);
+        for (int i = 0; i < 30; i++) {
+            int st = 0;
+            if (waitpid(c->pid, &st, WNOHANG) > 0) {
+                c->pid = -1;
+                break;
+            }
+            sleep_sec(0.05);
+        }
+        if (c->pid > 0) {
+            kill(c->pid, SIGKILL);
+            waitpid(c->pid, NULL, 0);
+            c->pid = -1;
+        }
+    }
+    if (c->thread_started) {
+        pthread_join(c->thread, NULL);
+        c->thread_started = false;
+    } else if (c->pipe_fd >= 0) {
+        close(c->pipe_fd);
+    }
+    c->pipe_fd = -1;
+    pthread_mutex_lock(&c->lock);
+    memset(c->latest_bars, 0, sizeof(c->latest_bars));
+    pthread_mutex_unlock(&c->lock);
+}
+
+static bool cava_is_dead(CAVAManager *c) {
+    if (c->pid <= 0) return false;
+    int st = 0;
+    pid_t r = waitpid(c->pid, &st, WNOHANG);
+    if (r > 0) {
+        c->pid = -1;
+        double lived = now_sec() - c->last_start_ts;
+        if (lived < 2.0) {
+            c->fail_streak++;
+            double backoff = (c->fail_streak >= 3) ? 30.0 : 5.0;
+            c->retry_after = now_sec() + backoff;
+            if (c->fail_streak == 1 || c->fail_streak == 3) {
+                log_msg("WARN: CAVA terminó prematuramente; reintento en %.0fs", backoff);
+            }
+        } else {
+            c->fail_streak = 0;
+            c->retry_after = 0.0;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void cava_snapshot(CAVAManager *c, int *out_bars) {
+    pthread_mutex_lock(&c->lock);
+    memcpy(out_bars, c->latest_bars, (size_t)c->num_bars * sizeof(int));
+    pthread_mutex_unlock(&c->lock);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Reproductor de sonidos TTS (cola secuencial con mpg123)                    */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    char clips[SOUND_MAX_CLIPS][64];
+    int count;
+    bool pause_mpd;
+} SoundItem;
+
+typedef struct {
+    char sounds_dir[MAX_PATH_LEN];
+    char mpg123_bin[128];
+    MPDController *mpd;
+
+    SoundItem queue[SOUND_QUEUE_CAP];
+    int q_head;
+    int q_tail;
+    int q_len;
+
+    bool stop;
+    bool has_mpg123;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    pthread_t thread;
+} SoundPlayer;
+
+static bool sound_file_exists(SoundPlayer *sp, const char *name, char *path_out, size_t sz) {
+    snprintf(path_out, sz, "%s/%s.mp3", sp->sounds_dir, name);
+    return access(path_out, R_OK) == 0;
+}
+
+static void sound_play_clip(SoundPlayer *sp, const char *name) {
+    if (!sp->has_mpg123) return;
+    char path[MAX_PATH_LEN + 80];
+    if (!sound_file_exists(sp, name, path, sizeof(path))) return;
+
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char *argv[] = {sp->mpg123_bin, "-q", path, NULL};
+        execvp(sp->mpg123_bin, argv);
+        _exit(127);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+}
+
+static void *sound_worker(void *arg) {
+    SoundPlayer *sp = (SoundPlayer *)arg;
+    bool paused_by_me = false;
+
+    while (1) {
+        pthread_mutex_lock(&sp->lock);
+        while (sp->q_len == 0 && !sp->stop) {
+            if (paused_by_me) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 150000000L;
+                if (ts.tv_nsec >= 1000000000L) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1000000000L;
+                }
+                int rc = pthread_cond_timedwait(&sp->cond, &sp->lock, &ts);
+                if (rc == ETIMEDOUT && sp->q_len == 0 && !sp->stop) {
+                    pthread_mutex_unlock(&sp->lock);
+                    mpd_simple_cmd(sp->mpd, "play");
+                    paused_by_me = false;
+                    pthread_mutex_lock(&sp->lock);
+                }
+            } else {
+                pthread_cond_wait(&sp->cond, &sp->lock);
+            }
+        }
+        if (sp->stop) {
+            pthread_mutex_unlock(&sp->lock);
+            break;
+        }
+        SoundItem item = sp->queue[sp->q_head];
+        sp->q_head = (sp->q_head + 1) % SOUND_QUEUE_CAP;
+        sp->q_len--;
+        pthread_mutex_unlock(&sp->lock);
+
+        if (item.pause_mpd && !paused_by_me) {
+            if (mpd_is_playing(sp->mpd, true)) {
+                mpd_simple_cmd(sp->mpd, "pause 1");
+                paused_by_me = true;
+                sleep_sec(0.25);
+            }
+        }
+
+        for (int i = 0; i < item.count && !sp->stop; i++) {
+            sound_play_clip(sp, item.clips[i]);
+        }
+
+        pthread_mutex_lock(&sp->lock);
+        bool empty_now = (sp->q_len == 0);
+        pthread_mutex_unlock(&sp->lock);
+        if (paused_by_me && empty_now && !sp->stop) {
+            sleep_sec(0.15);
+            mpd_simple_cmd(sp->mpd, "play");
+            paused_by_me = false;
+        }
+    }
+    return NULL;
+}
+
+static void sound_init(SoundPlayer *sp, const AppConfig *cfg, MPDController *mpd) {
+    memset(sp, 0, sizeof(*sp));
+    snprintf(sp->sounds_dir, sizeof(sp->sounds_dir), "%s", cfg->audio_sounds_dir);
+    snprintf(sp->mpg123_bin, sizeof(sp->mpg123_bin), "%s", cfg->audio_mpg123);
+    sp->mpd = mpd;
+    sp->has_mpg123 = binary_exists(sp->mpg123_bin);
+    if (!sp->has_mpg123) {
+        log_msg("WARN: binario '%s' no encontrado; locuciones TTS deshabilitadas", sp->mpg123_bin);
+    }
+    if (access(sp->sounds_dir, R_OK | X_OK) != 0) {
+        log_msg("WARN: directorio de sonidos no accesible '%s'", sp->sounds_dir);
+    }
+    pthread_mutex_init(&sp->lock, NULL);
+    pthread_cond_init(&sp->cond, NULL);
+    pthread_create(&sp->thread, NULL, sound_worker, sp);
+}
+
+static void sound_enqueue(SoundPlayer *sp, const char *c1, const char *c2, bool pause_mpd, bool flush_pending) {
+    if (!sp->has_mpg123) return;
+    SoundItem item;
+    memset(&item, 0, sizeof(item));
+    item.pause_mpd = pause_mpd;
+    char tmp[MAX_PATH_LEN + 80];
+    if (c1 && sound_file_exists(sp, c1, tmp, sizeof(tmp))) {
+        snprintf(item.clips[item.count++], 64, "%s", c1);
+    }
+    if (c2 && sound_file_exists(sp, c2, tmp, sizeof(tmp))) {
+        snprintf(item.clips[item.count++], 64, "%s", c2);
+    }
+    if (item.count == 0) return;
+
+    pthread_mutex_lock(&sp->lock);
+    if (flush_pending) {
+        sp->q_head = 0;
+        sp->q_tail = 0;
+        sp->q_len = 0;
+    }
+    if (sp->q_len < SOUND_QUEUE_CAP) {
+        sp->queue[sp->q_tail] = item;
+        sp->q_tail = (sp->q_tail + 1) % SOUND_QUEUE_CAP;
+        sp->q_len++;
+        pthread_cond_signal(&sp->cond);
+    }
+    pthread_mutex_unlock(&sp->lock);
+}
+
+static void sound_shutdown(SoundPlayer *sp) {
+    pthread_mutex_lock(&sp->lock);
+    sp->stop = true;
+    pthread_cond_broadcast(&sp->cond);
+    pthread_mutex_unlock(&sp->lock);
+    pthread_join(sp->thread, NULL);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Botones GPIO vía <linux/gpio.h> (/dev/gpiochip0)                          */
+/* ------------------------------------------------------------------------- */
+typedef enum {
+    GPIO_EVT_NONE = 0,
+    GPIO_EVT_BLACK_SHORT,
+    GPIO_EVT_WHITE_SHORT,
+    GPIO_EVT_WHITE_LONG,
+    GPIO_EVT_BOTH
+} GPIOEvent;
+
+typedef struct {
+    int line_fd;
+    int pin_black;
+    int pin_white;
+    double debounce;
+    double long_press;
+    double min_press;
+    double both_window;
+
+    bool has_press_black;
+    bool has_press_white;
+    double press_black;
+    double press_white;
+    double last_black;
+    double last_white;
+    bool prev_black;
+    bool prev_white;
+    bool ignore_rel_black;
+    bool ignore_rel_white;
+} GPIOController;
+
+static void gpio_init(GPIOController *g, const AppConfig *cfg) {
+    memset(g, 0, sizeof(*g));
+    g->line_fd = -1;
+    g->pin_black = cfg->gpio_black;
+    g->pin_white = cfg->gpio_white;
+    g->debounce = cfg->gpio_debounce;
+    g->long_press = cfg->gpio_long_press;
+    g->min_press = cfg->gpio_min_press;
+    g->both_window = cfg->gpio_both_window;
+
+    const char *chips[] = {"/dev/gpiochip0", "/dev/gpiochip4"};
+    bool perm_denied = false;
+    for (int i = 0; i < 2; i++) {
+        int chip_fd = open(chips[i], O_RDONLY);
+        if (chip_fd < 0) {
+            if (errno == EACCES) perm_denied = true;
+            continue;
+        }
+
+        struct gpiohandle_request req;
+        memset(&req, 0, sizeof(req));
+        req.lineoffsets[0] = (uint32_t)g->pin_black;
+        req.lineoffsets[1] = (uint32_t)g->pin_white;
+        req.lines = 2;
+        snprintf(req.consumer_label, sizeof(req.consumer_label), "multimedia");
+        req.flags = GPIOHANDLE_REQUEST_INPUT | GPIOHANDLE_REQUEST_BIAS_PULL_UP;
+
+        if (ioctl(chip_fd, GPIO_GET_LINEHANDLE_IOCTL, &req) < 0) {
+            req.flags = GPIOHANDLE_REQUEST_INPUT;
+            if (ioctl(chip_fd, GPIO_GET_LINEHANDLE_IOCTL, &req) < 0) {
+                close(chip_fd);
+                continue;
+            }
+        }
+        close(chip_fd);
+        g->line_fd = req.fd;
+        log_msg("GPIO %d (negro) y %d (blanco) configurados en %s",
+                g->pin_black, g->pin_white, chips[i]);
+        return;
+    }
+    log_msg("WARN: GPIO no disponible (/dev/gpiochip0)%s",
+            perm_denied ? " [revisa grupo 'gpio']" : "");
+}
+
+static void gpio_shutdown(GPIOController *g) {
+    if (g->line_fd >= 0) {
+        close(g->line_fd);
+        g->line_fd = -1;
+    }
+}
+
+typedef void (*GPIOEventCb)(GPIOEvent evt, void *ctx);
+
+static void gpio_poll(GPIOController *g, double now, GPIOEventCb cb, void *ctx) {
+    if (g->line_fd < 0) return;
+    struct gpiohandle_data data;
+    memset(&data, 0, sizeof(data));
+    if (ioctl(g->line_fd, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &data) < 0) return;
+
+    bool black_pressed = (data.values[0] == 0);
+    bool white_pressed = (data.values[1] == 0);
+
+    if (black_pressed && !g->prev_black) {
+        if (now - g->last_black >= g->debounce) {
+            g->press_black = now;
+            g->has_press_black = true;
+            g->last_black = now;
+            g->ignore_rel_black = false;
+        }
+    }
+    if (white_pressed && !g->prev_white) {
+        if (now - g->last_white >= g->debounce) {
+            g->press_white = now;
+            g->has_press_white = true;
+            g->last_white = now;
+            g->ignore_rel_white = false;
+        }
+    }
+
+    bool both = false;
+    if (black_pressed && !g->prev_black && white_pressed && !g->ignore_rel_white) {
+        if (g->has_press_white && (now - g->press_white) <= g->both_window) both = true;
+    } else if (white_pressed && !g->prev_white && black_pressed && !g->ignore_rel_black) {
+        if (g->has_press_black && (now - g->press_black) <= g->both_window) both = true;
+    }
+
+    if (both) {
+        g->has_press_black = false;
+        g->has_press_white = false;
+        g->ignore_rel_black = true;
+        g->ignore_rel_white = true;
+        cb(GPIO_EVT_BOTH, ctx);
+    }
+
+    if (!black_pressed && g->prev_black) {
+        if (g->ignore_rel_black) {
+            g->ignore_rel_black = false;
+        } else if (g->has_press_black) {
+            double dur = now - g->press_black;
+            if (dur >= g->min_press && dur < g->long_press) {
+                cb(GPIO_EVT_BLACK_SHORT, ctx);
+            }
+        }
+        g->has_press_black = false;
+    }
+
+    if (!white_pressed && g->prev_white) {
+        if (g->ignore_rel_white) {
+            g->ignore_rel_white = false;
+        } else if (g->has_press_white) {
+            double dur = now - g->press_white;
+            if (dur >= g->long_press) cb(GPIO_EVT_WHITE_LONG, ctx);
+            else if (dur >= g->min_press) cb(GPIO_EVT_WHITE_SHORT, ctx);
+        }
+        g->has_press_white = false;
+    }
+
+    g->prev_black = black_pressed;
+    g->prev_white = white_pressed;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Métricas del sistema y red                                                */
+/* ------------------------------------------------------------------------- */
+typedef struct {
+    unsigned long long prev_total;
+    unsigned long long prev_idle;
+    double last_cpu_ts;
+    double cached_cpu;
+} SysMetrics;
+
+static double sys_cpu_percent(SysMetrics *sm) {
+    double now = now_sec();
+    if (sm->last_cpu_ts > 0.0 && (now - sm->last_cpu_ts) < 1.0) {
+        return sm->cached_cpu;
+    }
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return sm->cached_cpu;
+
+    unsigned long long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, sirq = 0, steal = 0;
+    int n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &user, &nice, &sys, &idle, &iowait, &irq, &sirq, &steal);
+    fclose(f);
+    if (n < 4) return sm->cached_cpu;
+
+    unsigned long long idle_all = idle + iowait;
+    unsigned long long total = user + nice + sys + idle_all + irq + sirq + steal;
+
+    if (sm->prev_total > 0 && total > sm->prev_total) {
+        unsigned long long d_total = total - sm->prev_total;
+        unsigned long long d_idle = (idle_all >= sm->prev_idle) ? (idle_all - sm->prev_idle) : 0;
+        sm->cached_cpu = 100.0 * (double)(d_total - d_idle) / (double)d_total;
+    }
+    sm->prev_total = total;
+    sm->prev_idle = idle_all;
+    sm->last_cpu_ts = now;
+    return sm->cached_cpu;
+}
+
+static double sys_ram_percent(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0.0;
+    char line[256];
+    unsigned long long total = 0, avail = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemTotal: %llu kB", &total) == 1) continue;
+        if (sscanf(line, "MemAvailable: %llu kB", &avail) == 1) break;
+    }
+    fclose(f);
+    if (total == 0) return 0.0;
+    return 100.0 * (double)(total - avail) / (double)total;
+}
+
+static double sys_disk_percent(const char *path) {
+    struct statvfs sv;
+    if (statvfs(path, &sv) != 0 || sv.f_blocks == 0) return 0.0;
+    unsigned long long used = sv.f_blocks - sv.f_bfree;
+    unsigned long long avail_total = used + sv.f_bavail;
+    if (avail_total == 0) return 0.0;
+    return 100.0 * (double)used / (double)avail_total;
+}
+
+static bool sys_is_mountpoint(const char *path) {
+    struct stat st_path, st_parent;
+    if (stat(path, &st_path) != 0) return false;
+    char parent[MAX_PATH_LEN + 4];
+    snprintf(parent, sizeof(parent), "%s/..", path);
+    if (stat(parent, &st_parent) != 0) return false;
+    return st_path.st_dev != st_parent.st_dev;
+}
+
+static double sys_cpu_temp(void) {
+    FILE *f = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
+    if (!f) return 0.0;
+    long raw = 0;
+    if (fscanf(f, "%ld", &raw) != 1) raw = 0;
+    fclose(f);
+    return (double)raw / 1000.0;
+}
+
+static void net_get_type(char *out, size_t sz) {
+    FILE *f = fopen("/proc/net/route", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char iface[64], dest[64];
+            if (sscanf(line, "%63s %63s", iface, dest) == 2 && strcmp(dest, "00000000") == 0) {
+                snprintf(out, sz, "%s", iface);
+                fclose(f);
+                return;
+            }
+        }
+        fclose(f);
+    }
+    snprintf(out, sz, "desconocida");
+}
+
+static void net_get_ip(char *out, size_t sz) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s >= 0) {
+        struct sockaddr_in dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(80);
+        inet_pton(AF_INET, "8.8.8.8", &dst.sin_addr);
+        if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0) {
+            struct sockaddr_in local;
+            socklen_t len = sizeof(local);
+            if (getsockname(s, (struct sockaddr *)&local, &len) == 0) {
+                inet_ntop(AF_INET, &local.sin_addr, out, (socklen_t)sz);
+                close(s);
+                return;
+            }
+        }
+        close(s);
+    }
+    snprintf(out, sz, "Sin red");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Páginas OLED                                                              */
+/* ------------------------------------------------------------------------- */
+static void oled_page_clock(OLEDDisplay *d) {
+    time_t t = time(NULL);
+    struct tm tm_now;
+    localtime_r(&t, &tm_now);
+
+    char fecha[32], hora[16];
+    strftime(fecha, sizeof(fecha), "%d/%m/%Y", &tm_now);
+    strftime(hora, sizeof(hora), "%H:%M:%S", &tm_now);
+
+    oled_header(d, fecha);
+    FontId fid = FONT_GRANDE;
+    if (oled_text_width(d, fid, hora) > d->width - 4) fid = FONT_IP;
+    int x = (d->width - oled_text_width(d, fid, hora)) / 2;
+    if (x < 0) x = 0;
+    oled_draw_text(d, fid, x, 24, hora);
+}
+
+static void oled_page_net(OLEDDisplay *d) {
+    char tipo[64], ip[64];
+    net_get_type(tipo, sizeof(tipo));
+    net_get_ip(ip, sizeof(ip));
+    oled_header(d, tipo);
+
+    FontId fid = FONT_IP;
+    if (oled_text_width(d, fid, ip) > d->width - 6) fid = FONT_BOLD;
+    int x = (d->width - oled_text_width(d, fid, ip)) / 2;
+    if (x < 0) x = 0;
+    oled_draw_text(d, fid, x, 28, ip);
+}
+
+static void oled_page_system(OLEDDisplay *d, SysMetrics *sm) {
+    oled_header(d, "SISTEMA");
+    double cpu = sys_cpu_percent(sm);
+    double ram = sys_ram_percent();
+    double sd = sys_disk_percent("/");
+    double temp = sys_cpu_temp();
+
+    char buf[32];
+    snprintf(buf, sizeof(buf), "CPU %4.0f%%", cpu);
+    oled_draw_text(d, FONT_NORMAL, 0, 17, buf);
+    oled_progress_bar(d, 62, 20, 64, 8, cpu);
+
+    snprintf(buf, sizeof(buf), "RAM %4.0f%%", ram);
+    oled_draw_text(d, FONT_NORMAL, 0, 29, buf);
+    oled_progress_bar(d, 62, 32, 64, 8, ram);
+
+    snprintf(buf, sizeof(buf), "SD  %4.0f%%", sd);
+    oled_draw_text(d, FONT_NORMAL, 0, 41, buf);
+    oled_progress_bar(d, 62, 44, 64, 8, sd);
+
+    snprintf(buf, sizeof(buf), "Temp %.1f C", temp);
+    oled_draw_text(d, FONT_NORMAL, 0, 52, buf);
+}
+
+static void oled_page_uptime(OLEDDisplay *d) {
+    oled_header(d, "UPTIME");
+    char texto[48] = "N/D";
+    FILE *f = fopen("/proc/uptime", "r");
+    if (f) {
+        double segs = 0.0;
+        if (fscanf(f, "%lf", &segs) == 1) {
+            long total = (long)segs;
+            long dias = total / 86400;
+            long horas = (total % 86400) / 3600;
+            long mins = (total % 3600) / 60;
+            if (dias > 0) snprintf(texto, sizeof(texto), "%ldd %ldh %ldm", dias, horas, mins);
+            else snprintf(texto, sizeof(texto), "%ldh %ldm", horas, mins);
+        }
+        fclose(f);
+    }
+    FontId fid = FONT_GRANDE;
+    if (oled_text_width(d, fid, texto) > d->width - 6) fid = FONT_IP;
+    if (oled_text_width(d, fid, texto) > d->width - 6) fid = FONT_BOLD;
+    int x = (d->width - oled_text_width(d, fid, texto)) / 2;
+    if (x < 0) x = 0;
+    oled_draw_text(d, fid, x, 26, texto);
+}
+
+static void oled_page_disks(OLEDDisplay *d, const char *ssd_path) {
+    oled_header(d, "DISCOS");
+    double uso_sd = sys_disk_percent("/");
+    char buf[48];
+    snprintf(buf, sizeof(buf), "SD : %4.0f%%", uso_sd);
+    oled_draw_text(d, FONT_NORMAL, 0, 18, buf);
+    oled_progress_bar(d, 62, 21, 64, 8, uso_sd);
+
+    if (sys_is_mountpoint(ssd_path)) {
+        double uso_ssd = sys_disk_percent(ssd_path);
+        snprintf(buf, sizeof(buf), "SSD: %4.0f%%", uso_ssd);
+        oled_draw_text(d, FONT_NORMAL, 0, 34, buf);
+        oled_progress_bar(d, 62, 37, 64, 8, uso_ssd);
+    } else {
+        oled_draw_text(d, FONT_NORMAL, 0, 34, "SSD: no montado");
+    }
+}
+
+static void oled_page_mpd(OLEDDisplay *d, MPDController *mpd, double sleep_scroll) {
+    oled_header(d, "MPD");
+    char titulo[MAX_STR_LEN], artista[MAX_STR_LEN], icon[16];
+    mpd_get_state(mpd, false, titulo, sizeof(titulo), artista, sizeof(artista), icon, sizeof(icon));
+    oled_draw_icon(d, icon, d->width - 8, 6, 8);
+
+    if (!titulo[0] && !artista[0]) {
+        oled_draw_text(d, FONT_NORMAL, 0, 28, "MPD: sin cancion");
+        return;
+    }
+
+    const char *art_src = artista[0] ? artista : "Desconocido";
+    const char *tit_src = titulo[0] ? titulo : "Sin titulo";
+
+    char art_fit[MAX_STR_LEN];
+    oled_truncate(d, FONT_NORMAL, art_src, art_fit, sizeof(art_fit), d->width - 2);
+    oled_draw_text(d, FONT_NORMAL, 0, 19, art_fit);
+    oled_hline(d, 0, d->width - 1, 32);
+
+    int tw = oled_text_width(d, FONT_MEDIA, tit_src);
+    double now = now_sec();
+    if (strcmp(tit_src, d->mpd_scroll_text) != 0) {
+        snprintf(d->mpd_scroll_text, sizeof(d->mpd_scroll_text), "%s", tit_src);
+        d->mpd_scroll_width = tw;
+        d->mpd_scroll_x = 0;
+        d->mpd_scroll_last = now;
+        d->mpd_scroll_done = false;
+        d->mpd_scroll_done_time = 0.0;
+    }
+
+    if (tw > d->width - 2) {
+        if (!d->mpd_scroll_done && (now - d->mpd_scroll_last) >= sleep_scroll) {
+            d->mpd_scroll_x -= 3;
+            d->mpd_scroll_last = now;
+        }
+        if (!d->mpd_scroll_done && (d->mpd_scroll_x + d->mpd_scroll_width) <= (d->width - 4)) {
+            d->mpd_scroll_done = true;
+            d->mpd_scroll_done_time = now;
+        }
+        if (d->mpd_scroll_done && (now - d->mpd_scroll_done_time) >= 1.0) {
+            d->mpd_scroll_x = 0;
+            d->mpd_scroll_done = false;
+            d->mpd_scroll_done_time = 0.0;
+            d->mpd_scroll_last = now;
+        }
+    }
+
+    oled_draw_text(d, FONT_MEDIA, d->mpd_scroll_x, 37, tit_src);
+}
+
+static void oled_draw_info_page(OLEDDisplay *d, int idx, SysMetrics *sm, MPDController *mpd, const AppConfig *cfg) {
+    if (d->i2c_fd < 0) return;
+    oled_clear_fb(d);
+    switch (idx % 6) {
+        case 0: oled_page_clock(d); break;
+        case 1: oled_page_net(d); break;
+        case 2: oled_page_system(d, sm); break;
+        case 3: oled_page_uptime(d); break;
+        case 4: oled_page_disks(d, cfg->ui_ssd_mount_path); break;
+        case 5: oled_page_mpd(d, mpd, cfg->ui_sleep_mpd_scroll); break;
+    }
+    oled_flush(d, false);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Aplicación principal                                                      */
+/* ------------------------------------------------------------------------- */
+typedef enum {
+    APP_NORMAL = 0,
+    APP_MENU,
+    APP_VOLUMEN
+} AppState;
+
+static volatile sig_atomic_t g_running = 1;
+
+static void on_sigterm(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+typedef struct {
+    AppConfig cfg;
+    OLEDDisplay oled;
+    CAVAManager cava;
+    MPDController mpd;
+    SoundPlayer sound;
+    GPIOController gpio;
+    SysMetrics metrics;
+
+    AppState state;
+    int menu_opt;
+    int page_idx;
+    double phase_start;
+    bool phase_bars;
+    double last_page_change;
+    double last_mpd_check;
+    double last_render;
+    bool music_playing;
+} MultimediaApp;
+
+static void reset_mpd_scroll(OLEDDisplay *d) {
+    d->mpd_scroll_text[0] = '\0';
+    d->mpd_scroll_width = 0;
+    d->mpd_scroll_x = 0;
+    d->mpd_scroll_last = 0.0;
+    d->mpd_scroll_done = false;
+    d->mpd_scroll_done_time = 0.0;
+}
+
+static void app_adjust_volume(MultimediaApp *app, int delta) {
+    int vol = mpd_volume_delta(&app->mpd, delta);
+    if (vol < 0) {
+        oled_show_override(&app->oled, "volumen", "VOLUMEN N/D", 3.0, true);
+        return;
+    }
+    int vol_tts = ((vol + 2) / 5) * 5;
+    if (vol_tts > 100) vol_tts = 100;
+    char clip[24], txt[32];
+    snprintf(clip, sizeof(clip), "vol_%d", vol_tts);
+    snprintf(txt, sizeof(txt), "VOLUMEN %d%%", vol);
+    sound_enqueue(&app->sound, clip, NULL, true, true);
+    oled_show_override(&app->oled, "volumen", txt, 3.0, true);
+}
+
+static void app_confirm_option(MultimediaApp *app) {
+    const char *opt = app->cfg.menu_options[app->menu_opt];
+    log_msg("Confirmando: %s", opt);
+
+    if (strcmp(opt, "Radio HCJB") == 0) {
+        sound_enqueue(&app->sound, "cargando_radio", NULL, true, true);
+        oled_show_override(&app->oled, "cargando", "RADIO HCJB", 3.0, false);
+        mpd_clear_add_url(&app->mpd, app->cfg.mpd_hcjb_url);
+        app->state = APP_NORMAL;
+    } else if (strcmp(opt, "Favoritos") == 0) {
+        sound_enqueue(&app->sound, "cargando_musica", NULL, true, true);
+        oled_show_override(&app->oled, "cargando", "FAVORITOS", 3.0, false);
+        mpd_findadd_artist(&app->mpd, app->cfg.mpd_favorite_artist);
+        app->state = APP_NORMAL;
+    } else if (strcmp(opt, "Aleatorio todo") == 0) {
+        sound_enqueue(&app->sound, "cargando_musica", NULL, true, true);
+        oled_show_override(&app->oled, "cargando", "ALEATORIO TODO", 3.0, false);
+        mpd_add_random_library(&app->mpd);
+        app->state = APP_NORMAL;
+    } else if (strcmp(opt, "Volumen") == 0) {
+        sound_enqueue(&app->sound, "volumen_modo", NULL, true, true);
+        oled_show_override(&app->oled, "volumen", "MODO VOLUMEN", 3.0, true);
+        app->state = APP_VOLUMEN;
+        log_msg("Entrando en modo volumen");
+    }
+}
+
+static void app_on_gpio(GPIOEvent evt, void *ctx) {
+    MultimediaApp *app = (MultimediaApp *)ctx;
+    log_msg("GPIO evento: %d (estado=%d)", (int)evt, (int)app->state);
+
+    if (evt == GPIO_EVT_BOTH) {
+        if (app->state == APP_MENU || app->state == APP_VOLUMEN) {
+            app->state = APP_NORMAL;
+            log_msg("Saliendo del menu/volumen");
+            app->oled.override_until = 0.0;
+            sound_enqueue(&app->sound, "saliendo", NULL, true, true);
+        } else {
+            app->state = APP_MENU;
+            app->menu_opt = 0;
+            log_msg("Entrando en menu");
+            oled_show_override(&app->oled, "menu", app->cfg.menu_options[0], 3.0, true);
+            sound_enqueue(&app->sound, "menu", "opcion_1", true, true);
+        }
+    } else if (evt == GPIO_EVT_BLACK_SHORT) {
+        if (app->state == APP_VOLUMEN) {
+            app_adjust_volume(app, +5);
+        } else if (app->state == APP_MENU) {
+            app_confirm_option(app);
+        } else {
+            bool playing = mpd_toggle(&app->mpd);
+            if (playing) {
+                sound_enqueue(&app->sound, "play", NULL, true, true);
+                oled_show_override(&app->oled, "play", "PLAY", 3.0, false);
+            } else {
+                sound_enqueue(&app->sound, "pausa", NULL, true, true);
+                oled_show_override(&app->oled, "pausa", "PAUSA", 3.0, false);
+            }
+        }
+    } else if (evt == GPIO_EVT_WHITE_SHORT) {
+        if (app->state == APP_VOLUMEN) {
+            app_adjust_volume(app, -5);
+        } else if (app->state == APP_MENU) {
+            app->menu_opt = (app->menu_opt + 1) % app->cfg.menu_count;
+            const char *nombre = app->cfg.menu_options[app->menu_opt];
+            char clip[24];
+            snprintf(clip, sizeof(clip), "opcion_%d", app->menu_opt + 1);
+            oled_show_override(&app->oled, "opcion", nombre, 3.0, true);
+            sound_enqueue(&app->sound, clip, NULL, true, true);
+        } else {
+            mpd_simple_cmd(&app->mpd, "next");
+            sound_enqueue(&app->sound, "siguiente", NULL, true, true);
+            oled_show_override(&app->oled, "siguiente", "SIGUIENTE", 3.0, false);
+        }
+    } else if (evt == GPIO_EVT_WHITE_LONG) {
+        if (app->state == APP_MENU) {
+            app->menu_opt = (app->menu_opt - 1 + app->cfg.menu_count) % app->cfg.menu_count;
+            const char *nombre = app->cfg.menu_options[app->menu_opt];
+            char clip[24];
+            snprintf(clip, sizeof(clip), "opcion_%d", app->menu_opt + 1);
+            oled_show_override(&app->oled, "opcion", nombre, 3.0, true);
+            sound_enqueue(&app->sound, clip, NULL, true, true);
+        } else if (app->state == APP_NORMAL) {
+            mpd_simple_cmd(&app->mpd, "previous");
+            sound_enqueue(&app->sound, "anterior", NULL, true, true);
+            oled_show_override(&app->oled, "anterior", "ANTERIOR", 3.0, false);
+        }
+    }
+}
+
+static void app_render(MultimediaApp *app, double now) {
+    if (now < app->oled.override_until) return;
+
+    double interval;
+    if (app->phase_bars && app->music_playing) {
+        interval = app->cfg.ui_sleep_bars;
+    } else if (app->page_idx == 5 && app->oled.mpd_scroll_width > app->oled.width - 2) {
+        interval = app->cfg.ui_sleep_mpd_scroll;
+    } else {
+        interval = app->cfg.ui_sleep_info;
+    }
+
+    if ((now - app->last_render) < interval) return;
+    app->last_render = now;
+
+    if (app->phase_bars && app->music_playing) {
+        int bars[MAX_BARS];
+        cava_snapshot(&app->cava, bars);
+        oled_draw_bars(&app->oled, bars, app->cava.num_bars, app->cfg.cava_ascii_max);
+    } else {
+        oled_draw_info_page(&app->oled, app->page_idx, &app->metrics, &app->mpd, &app->cfg);
+    }
+}
+
+static void app_tick(MultimediaApp *app, double now) {
+    if ((now - app->last_mpd_check) >= app->cfg.ui_check_mpd_interval) {
+        bool nuevo = mpd_is_playing(&app->mpd, false);
+        if (nuevo != app->music_playing) {
+            app->music_playing = nuevo;
+            app->phase_start = now;
+            app->page_idx = 0;
+            app->last_page_change = now;
+            reset_mpd_scroll(&app->oled);
+            if (nuevo) {
+                app->phase_bars = true;
+                cava_start(&app->cava);
+            } else {
+                app->phase_bars = false;
+                cava_stop(&app->cava);
+            }
+        }
+        app->last_mpd_check = now;
+    }
+
+    if (app->phase_bars && app->music_playing) {
+        if (cava_is_dead(&app->cava)) {
+            cava_stop(&app->cava);
+        }
+        if (!app->cava.running) {
+            cava_start(&app->cava);
+        }
+        if ((now - app->phase_start) >= (double)app->cfg.ui_bars_seconds) {
+            app->phase_bars = false;
+            app->phase_start = now;
+            app->page_idx = 0;
+            app->last_page_change = now;
+            reset_mpd_scroll(&app->oled);
+            cava_stop(&app->cava);
+        }
+    } else {
+        double info_dur = (double)(app->cfg.ui_info_seconds_per_page * 6);
+        if (app->music_playing && (now - app->phase_start) >= info_dur) {
+            app->phase_bars = true;
+            app->phase_start = now;
+            cava_start(&app->cava);
+        } else if ((now - app->last_page_change) >= (double)app->cfg.ui_info_seconds_per_page) {
+            app->page_idx = (app->page_idx + 1) % 6;
+            app->last_page_change = now;
+            if (app->page_idx == 5) reset_mpd_scroll(&app->oled);
+        }
+    }
+
+    app_render(app, now);
+}
+
+int main(int argc, char **argv) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigterm;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    char base_dir[MAX_PATH_LEN];
+    get_base_dir(base_dir, sizeof(base_dir));
+
+    char cfg_path[MAX_PATH_LEN + 32];
+    if (argc > 1 && argv[1][0]) {
+        snprintf(cfg_path, sizeof(cfg_path), "%s", argv[1]);
+    } else {
+        snprintf(cfg_path, sizeof(cfg_path), "%s/config.yaml", base_dir);
+        if (access(cfg_path, R_OK) != 0 && access("config.yaml", R_OK) == 0) {
+            snprintf(cfg_path, sizeof(cfg_path), "config.yaml");
+        }
+    }
+
+    MultimediaApp app;
+    memset(&app, 0, sizeof(app));
+    config_init_defaults(&app.cfg, base_dir);
+    if (access(cfg_path, R_OK) == 0) {
+        config_load_yaml(&app.cfg, cfg_path);
+        log_msg("Configuración cargada: %s", cfg_path);
+    } else {
+        log_msg("WARN: no se encontró config.yaml (%s); usando valores por defecto", cfg_path);
+    }
+
+    oled_init(&app.oled, &app.cfg);
+    cava_init(&app.cava, &app.cfg);
+    mpd_init(&app.mpd, &app.cfg);
+    sound_init(&app.sound, &app.cfg, &app.mpd);
+    gpio_init(&app.gpio, &app.cfg);
+    sys_cpu_percent(&app.metrics);
+
+    app.state = APP_NORMAL;
+    app.phase_start = now_sec();
+    app.last_page_change = app.phase_start;
+
+    log_msg("Multimedia unificado (C) iniciado.");
+    while (g_running) {
+        double now = now_sec();
+        gpio_poll(&app.gpio, now, app_on_gpio, &app);
+        app_tick(&app, now);
+        double rest = app.cfg.gpio_poll_interval - (now_sec() - now);
+        if (rest > 0.0) sleep_sec(rest);
+    }
+
+    log_msg("Deteniendo multimedia...");
+    sound_shutdown(&app.sound);
+    cava_stop(&app.cava);
+    oled_shutdown(&app.oled);
+    gpio_shutdown(&app.gpio);
+    log_msg("Multimedia unificado detenido.");
+    return 0;
+}

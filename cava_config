@@ -1,0 +1,37 @@
+[general]
+bars = 12
+framerate = 20
+autosens = 1
+sensitivity = 130
+lower_cutoff_freq = 50
+higher_cutoff_freq = 12000
+
+[input]
+method = fifo
+source = /tmp/mpd.fifo
+sample_rate = 44100
+sample_bits = 16
+channels = 2
+
+[output]
+method = raw
+channels = mono
+mono_option = average
+reverse = 0
+raw_target = /dev/stdout
+data_format = ascii
+ascii_max_range = 62
+bar_delimiter = 32
+frame_delimiter = 10
+
+[smoothing]
+noise_reduction = 25
+monstercat = 0
+waves = 0
+
+[eq]
+1 = 1.1
+2 = 0.8
+3 = 0.8
+4 = 1.0
+5 = 1.25

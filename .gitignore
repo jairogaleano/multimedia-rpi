@@ -16,3 +16,8 @@ Thumbs.db
 
 # Logs
 *.log
+# Binario compilado
+multimedia
+
+# Paquete de despliegue
+*.tar.gz

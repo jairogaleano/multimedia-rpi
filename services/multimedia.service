@@ -1,15 +1,16 @@
 [Unit]
 Description=Proyecto Multimedia Unificado (OLED + GPIO + MPD)
-After=network.target mpd.service
-Wants=mpd.service
+After=network-online.target sound.target mpd.service
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=plex
+Group=plex
 WorkingDirectory=/home/plex/Documentos/multimedia
-ExecStart=/usr/bin/python3 /home/plex/Documentos/multimedia/main.py
+ExecStart=/home/plex/Documentos/multimedia/multimedia
 Restart=always
-RestartSec=5
+RestartSec=3
 StandardOutput=journal
 StandardError=journal
 
