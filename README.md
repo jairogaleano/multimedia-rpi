@@ -96,8 +96,16 @@ audio_output {
     name           "Visualizer FIFO"
     path           "/tmp/mpd.fifo"
     format         "44100:16:2"
+    buffer_time    "50000"
+    period_time    "12500"
 }
 ```
+
+> **Sincronización visualizador/audio:** el `buffer_time`/`period_time` del FIFO
+> deben coincidir con los del output ALSA (50 ms / 12.5 ms). Si el FIFO tiene un
+> buffer mayor, las barras se desfasan respecto al sonido. Además se recomienda
+> `audio_buffer_size "2048"` y `buffer_before_play "2%"` en el `mpd.conf` global.
+
 
 ## Configuración CAVA
 
@@ -106,7 +114,7 @@ En `/home/plex/.config/cava/config`:
 ```ini
 [general]
 bars = 12
-framerate = 25
+framerate = 30
 lower_cutoff_freq = 60
 higher_cutoff_freq = 12000
 
@@ -126,7 +134,7 @@ data_format = ascii
 ascii_max_range = 62
 
 [smoothing]
-noise_reduction = 30
+noise_reduction = 15
 monstercat = 0
 waves = 0
 

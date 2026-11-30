@@ -1,6 +1,6 @@
 [general]
 bars = 12
-framerate = 20
+framerate = 30
 autosens = 1
 sensitivity = 130
 lower_cutoff_freq = 50
@@ -25,7 +25,7 @@ bar_delimiter = 32
 frame_delimiter = 10
 
 [smoothing]
-noise_reduction = 25
+noise_reduction = 15
 monstercat = 0
 waves = 0
 
