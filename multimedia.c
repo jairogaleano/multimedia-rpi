@@ -28,6 +28,7 @@
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -53,6 +54,10 @@
 #define MAX_STR_LEN 256
 #define SOUND_QUEUE_CAP 16
 #define SOUND_MAX_CLIPS 4
+
+/* OLED SSD1306: 128x64 como maximo (framebuffer estatico de 1024 B). */
+#define OLED_MAX_WIDTH 128
+#define OLED_MAX_PAGES 8
 
 /* ------------------------------------------------------------------------- */
 /* Utilidades de tiempo y log                                                */
@@ -344,6 +349,14 @@ static void config_load_yaml(AppConfig *cfg, const char *path) {
         }
     }
     fclose(f);
+    /* El framebuffer es estatico (OLED_MAX_WIDTH x OLED_MAX_PAGES), asi que un
+       width/height absurdo en el YAML desbordaria al dibujar. Se acota aqui. */
+    if (cfg->oled_width < 1) cfg->oled_width = OLED_MAX_WIDTH;
+    if (cfg->oled_width > OLED_MAX_WIDTH) cfg->oled_width = OLED_MAX_WIDTH;
+    if (cfg->oled_height < 8) cfg->oled_height = OLED_MAX_PAGES * 8;
+    if (cfg->oled_height > OLED_MAX_PAGES * 8) cfg->oled_height = OLED_MAX_PAGES * 8;
+    cfg->oled_height = (cfg->oled_height / 8) * 8;
+    if (cfg->oled_height < 8) cfg->oled_height = 8;
     if (cfg->cava_num_bars < 1) cfg->cava_num_bars = 12;
     if (cfg->cava_num_bars > MAX_BARS) cfg->cava_num_bars = MAX_BARS;
     if (cfg->menu_count == 0) {
@@ -365,7 +378,6 @@ typedef enum {
     FONT_COUNT
 } FontId;
 
-#define OLED_MAX_WIDTH 128
 #define GLYPH_CACHE_SLOTS 192
 
 /* Glifo ya rasterizado por FreeType, guardado para no volver a medirlo ni a
@@ -724,7 +736,8 @@ static void oled_truncate(OLEDDisplay *d, FontId fid, const char *src, char *dst
 
 static void oled_flush(OLEDDisplay *d, bool force) {
     if (d->i2c_fd < 0) return;
-    if (d->width <= 0 || d->width > OLED_MAX_WIDTH || d->pages <= 0) return;
+    if (d->width <= 0 || d->width > OLED_MAX_WIDTH || d->pages <= 0 ||
+        d->pages > OLED_MAX_PAGES) return;
 
     const size_t fb_len = (size_t)d->width * (size_t)d->pages;
     if (!force && d->has_last_fb && memcmp(d->fb, d->last_fb, fb_len) == 0) {
@@ -766,9 +779,11 @@ static void oled_init(OLEDDisplay *d, const AppConfig *cfg) {
         close(d->i2c_fd);
         d->i2c_fd = -1;
     } else {
+        const uint8_t mux_ratio = (uint8_t)(d->height - 1);
+        const uint8_t com_pins = (d->height == 32) ? 0x02 : 0x12;
         const uint8_t init_seq[] = {
-            0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
-            0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x12,
+            0xAE, 0xD5, 0x80, 0xA8, mux_ratio, 0xD3, 0x00, 0x40,
+            0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, com_pins,
             0x81, 0xCF, 0xD9, 0xF1, 0xDB, 0x40, 0xA4, 0xA6,
             0x2E, 0xAF
         };
@@ -1196,6 +1211,19 @@ static void mpd_simple_cmd(MPDController *m, const char *cmd) {
     mpd_invalidate(m);
 }
 
+/* Reanuda la reproduccion SOLO si MPD esta en pausa. A diferencia de un "play"
+   a secas, no arranca la reproduccion si el usuario la habia detenido: evita
+   que una locucion deje sonando musica que estaba parada a proposito. */
+static void mpd_resume_if_paused(MPDController *m) {
+    const char *st_cmd[1] = {"status"};
+    MPDResponse resp;
+    if (mpd_send_cmds(m, st_cmd, 1, &resp) && strcmp(resp.state, "pause") == 0) {
+        const char *c[1] = {"pause 0"};
+        mpd_send_cmds(m, c, 1, NULL);
+        mpd_invalidate(m);
+    }
+}
+
 static int mpd_volume_delta(MPDController *m, int delta) {
     const char *st_cmd[1] = {"status"};
     MPDResponse resp;
@@ -1209,6 +1237,7 @@ static int mpd_volume_delta(MPDController *m, int delta) {
     snprintf(cmd, sizeof(cmd), "setvol %d", nv);
     const char *c[1] = {cmd};
     mpd_send_cmds(m, c, 1, NULL);
+    mpd_invalidate(m);
     return nv;
 }
 
@@ -1249,7 +1278,7 @@ typedef struct {
     int latest_bars[MAX_BARS];
     pid_t pid;
     int pipe_fd;
-    bool running;
+    atomic_bool running;
     bool available;
     double last_start_ts;
     double retry_after;
@@ -1261,6 +1290,7 @@ typedef struct {
 
 static void cava_init(CAVAManager *c, const AppConfig *cfg) {
     memset(c, 0, sizeof(*c));
+    atomic_init(&c->running, false);
     snprintf(c->config_path, sizeof(c->config_path), "%s", cfg->cava_config);
     snprintf(c->fifo_path, sizeof(c->fifo_path), "%s", cfg->cava_fifo);
     c->num_bars = cfg->cava_num_bars;
@@ -1290,7 +1320,7 @@ static void *cava_reader_thread(void *arg) {
 
     char line[1024];
     int parsed[MAX_BARS];
-    while (c->running && fgets(line, sizeof(line), fp)) {
+    while (atomic_load(&c->running) && fgets(line, sizeof(line), fp)) {
         int count = 0;
         char *p = line;
         while (*p && count < c->num_bars) {
@@ -1313,7 +1343,7 @@ static void *cava_reader_thread(void *arg) {
 }
 
 static void cava_start(CAVAManager *c) {
-    if (!c->available || c->running) return;
+    if (!c->available || atomic_load(&c->running)) return;
     double now = now_sec();
     if (now < c->retry_after) return;
 
@@ -1352,12 +1382,12 @@ static void cava_start(CAVAManager *c) {
     close(fds[1]);
     c->pid = pid;
     c->pipe_fd = fds[0];
-    c->running = true;
+    atomic_store(&c->running, true);
     c->last_start_ts = now;
     if (pthread_create(&c->thread, NULL, cava_reader_thread, c) == 0) {
         c->thread_started = true;
     } else {
-        c->running = false;
+        atomic_store(&c->running, false);
         close(c->pipe_fd);
         c->pipe_fd = -1;
         kill(c->pid, SIGTERM);
@@ -1367,8 +1397,8 @@ static void cava_start(CAVAManager *c) {
 }
 
 static void cava_stop(CAVAManager *c) {
-    if (!c->running && c->pid < 0) return;
-    c->running = false;
+    if (!atomic_load(&c->running) && c->pid < 0) return;
+    atomic_store(&c->running, false);
     if (c->pid > 0) {
         kill(c->pid, SIGTERM);
         for (int i = 0; i < 30; i++) {
@@ -1445,7 +1475,7 @@ typedef struct {
     int q_tail;
     int q_len;
 
-    bool stop;
+    atomic_bool stop;
     bool has_mpg123;
     pthread_mutex_t lock;
     pthread_cond_t cond;
@@ -1488,10 +1518,10 @@ static void *sound_worker(void *arg) {
 
     while (1) {
         pthread_mutex_lock(&sp->lock);
-        while (sp->q_len == 0 && !sp->stop) {
+        while (sp->q_len == 0 && !atomic_load(&sp->stop)) {
             pthread_cond_wait(&sp->cond, &sp->lock);
         }
-        if (sp->stop) {
+        if (atomic_load(&sp->stop)) {
             pthread_mutex_unlock(&sp->lock);
             break;
         }
@@ -1508,7 +1538,7 @@ static void *sound_worker(void *arg) {
             }
         }
 
-        for (int i = 0; i < item.count && !sp->stop; i++) {
+        for (int i = 0; i < item.count && !atomic_load(&sp->stop); i++) {
             sound_play_clip(sp, item.clips[i]);
         }
 
@@ -1518,19 +1548,20 @@ static void *sound_worker(void *arg) {
         bool empty_now = (sp->q_len == 0);
         pthread_mutex_unlock(&sp->lock);
 
-        if (paused_by_me && empty_now) {
-            mpd_simple_cmd(sp->mpd, "play");
+        if (paused_by_me && empty_now && !atomic_load(&sp->stop)) {
+            mpd_resume_if_paused(sp->mpd);
             paused_by_me = false;
         }
     }
 
     /* Al parar el servicio no se deja MPD en pausa por nuestra culpa. */
-    if (paused_by_me) mpd_simple_cmd(sp->mpd, "play");
+    if (paused_by_me) mpd_resume_if_paused(sp->mpd);
     return NULL;
 }
 
 static void sound_init(SoundPlayer *sp, const AppConfig *cfg, MPDController *mpd) {
     memset(sp, 0, sizeof(*sp));
+    atomic_init(&sp->stop, false);
     snprintf(sp->sounds_dir, sizeof(sp->sounds_dir), "%s", cfg->audio_sounds_dir);
     snprintf(sp->mpg123_bin, sizeof(sp->mpg123_bin), "%s", cfg->audio_mpg123);
     sp->mpd = mpd;
@@ -1577,7 +1608,7 @@ static void sound_enqueue(SoundPlayer *sp, const char *c1, const char *c2, bool 
 
 static void sound_shutdown(SoundPlayer *sp) {
     pthread_mutex_lock(&sp->lock);
-    sp->stop = true;
+    atomic_store(&sp->stop, true);
     pthread_cond_broadcast(&sp->cond);
     pthread_mutex_unlock(&sp->lock);
     pthread_join(sp->thread, NULL);
@@ -2122,6 +2153,7 @@ static void app_on_gpio(GPIOEvent evt, void *ctx) {
             app->state = APP_NORMAL;
             log_msg("Saliendo del menu/volumen");
             app->oled.override_until = 0.0;
+            app->last_render = 0.0;
             sound_enqueue(&app->sound, "saliendo", NULL, true, true);
         } else {
             app->state = APP_MENU;
@@ -2138,7 +2170,7 @@ static void app_on_gpio(GPIOEvent evt, void *ctx) {
         } else {
             bool playing = mpd_toggle(&app->mpd);
             if (playing) {
-                sound_enqueue(&app->sound, "play", NULL, true, true);
+                sound_enqueue(&app->sound, "play", NULL, false, true);
                 oled_show_override(&app->oled, "play", "PLAY", 3.0, false);
             } else {
                 sound_enqueue(&app->sound, "pausa", NULL, true, true);
@@ -2224,7 +2256,7 @@ static void app_tick(MultimediaApp *app, double now) {
         if (cava_is_dead(&app->cava)) {
             cava_stop(&app->cava);
         }
-        if (!app->cava.running) {
+        if (!atomic_load(&app->cava.running)) {
             cava_start(&app->cava);
         }
         if ((now - app->phase_start) >= (double)app->cfg.ui_bars_seconds) {
