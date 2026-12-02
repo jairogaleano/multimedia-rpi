@@ -111,9 +111,12 @@ El título de MPD hace scroll horizontal si no entra en el ancho de la pantalla.
 | `config.yaml` | Configuración (GPIO, OLED, MPD, UI, audio, CAVA, menú) |
 | `cava_config` | Plantilla de configuración de CAVA (copiar a `~/.config/cava/config`) |
 | `gen_sounds.py` | Generador de sonidos MP3 con gTTS (español) |
-| `sounds/` | Destino de los MP3 (vacío; genera con `gen_sounds.py`) |
 | `services/multimedia.service` | Unit de systemd |
-| `main.py` | Versión Python anterior — **histórico**, ya no se usa |
+| `LICENSE` | MIT |
+| `legacy/main.py` | Implementación Python anterior — **histórico**, no se compila ni se instala |
+
+`sounds/` no está en el repo: lo crea `gen_sounds.py` (los MP3 se generan, no se
+versionan). `make install` también crea el directorio vacío.
 
 ## Compilar e instalar
 
@@ -271,3 +274,7 @@ la pantalla funcionando y usar solo los dos botones externos (GPIO 17 y 27).
 
 No modificar nada dentro de `/home/plex/plex/`. Este proyecto vive en
 `/home/plex/Documentos/multimedia/`.
+
+## Licencia
+
+[MIT](LICENSE) © 2026 Jairo Galeano.
