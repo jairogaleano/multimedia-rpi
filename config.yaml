@@ -36,6 +36,7 @@ audio:
 
 cava:
   config: "/home/plex/.config/cava/config"
+  fifo: "/tmp/mpd.fifo"
   num_bars: 12
   ascii_max_range: 62
 

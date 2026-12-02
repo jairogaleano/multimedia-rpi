@@ -24,6 +24,7 @@
 #include <linux/gpio.h>
 #include <linux/i2c-dev.h>
 #include <math.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
@@ -147,6 +148,7 @@ typedef struct {
     char audio_mpg123[128];
 
     char cava_config[MAX_PATH_LEN];
+    char cava_fifo[MAX_PATH_LEN];
     int cava_num_bars;
     int cava_ascii_max;
 
@@ -234,6 +236,7 @@ static void config_init_defaults(AppConfig *cfg, const char *base_dir) {
     snprintf(cfg->audio_mpg123, sizeof(cfg->audio_mpg123), "mpg123");
 
     snprintf(cfg->cava_config, sizeof(cfg->cava_config), "/home/plex/.config/cava/config");
+    snprintf(cfg->cava_fifo, sizeof(cfg->cava_fifo), "/tmp/mpd.fifo");
     cfg->cava_num_bars = 12;
     cfg->cava_ascii_max = 62;
 
@@ -335,6 +338,7 @@ static void config_load_yaml(AppConfig *cfg, const char *path) {
             else if (strcmp(key, "mpg123") == 0) snprintf(cfg->audio_mpg123, sizeof(cfg->audio_mpg123), "%s", val);
         } else if (strcmp(section, "cava") == 0) {
             if (strcmp(key, "config") == 0) snprintf(cfg->cava_config, sizeof(cfg->cava_config), "%s", val);
+            else if (strcmp(key, "fifo") == 0) snprintf(cfg->cava_fifo, sizeof(cfg->cava_fifo), "%s", val);
             else if (strcmp(key, "num_bars") == 0) cfg->cava_num_bars = atoi(val);
             else if (strcmp(key, "ascii_max_range") == 0) cfg->cava_ascii_max = atoi(val);
         }
@@ -361,6 +365,26 @@ typedef enum {
     FONT_COUNT
 } FontId;
 
+#define OLED_MAX_WIDTH 128
+#define GLYPH_CACHE_SLOTS 192
+
+/* Glifo ya rasterizado por FreeType, guardado para no volver a medirlo ni a
+   renderizarlo. Importante en oled_truncate(), que re-mide cada prefijo
+   candidato, y en cada repintado del texto de MPD. */
+typedef struct {
+    bool used;
+    uint32_t codepoint;
+    int bitmap_left;
+    int bitmap_top;
+    int width;
+    int rows;
+    int pitch;
+    unsigned pixel_mode;
+    long advance_x;
+    uint8_t *bitmap;
+    size_t bitmap_cap;
+} GlyphEntry;
+
 typedef struct {
     int i2c_fd;
     int width;
@@ -374,6 +398,8 @@ typedef struct {
     FT_Library ft;
     FT_Face faces[FONT_COUNT];
     bool ft_ok;
+    GlyphEntry *glyphs[FONT_COUNT];  /* tabla de caché por fuente (calloc) */
+    GlyphEntry scratch;              /* respaldo cuando la tabla está llena */
 
     char mpd_scroll_text[MAX_STR_LEN];
     int mpd_scroll_width;
@@ -521,6 +547,79 @@ static int fallback_font_scale(FontId fid) {
     return (fid == FONT_GRANDE || fid == FONT_IP) ? 2 : 1;
 }
 
+static void glyph_cache_free(OLEDDisplay *d) {
+    for (int i = 0; i < FONT_COUNT; i++) {
+        if (!d->glyphs[i]) continue;
+        for (int j = 0; j < GLYPH_CACHE_SLOTS; j++) free(d->glyphs[i][j].bitmap);
+        free(d->glyphs[i]);
+        d->glyphs[i] = NULL;
+    }
+    free(d->scratch.bitmap);
+    d->scratch.bitmap = NULL;
+    d->scratch.bitmap_cap = 0;
+    d->scratch.used = false;
+}
+
+/* Devuelve las métricas y la máscara ya rasterizada de `cp`, cacheando el
+   resultado. Puede devolver &d->scratch (sin cachear) si la tabla está llena
+   o no hay memoria: el llamador debe consumirlo antes del siguiente glifo. */
+static GlyphEntry *glyph_get(OLEDDisplay *d, FontId fid, uint32_t cp) {
+    if (!d->ft_ok || !d->faces[fid]) return NULL;
+
+    if (!d->glyphs[fid]) {
+        /* Si no hay memoria para la tabla, d->glyphs[fid] queda en NULL y se
+           rasteriza siempre sobre el scratch (más lento, pero correcto). */
+        d->glyphs[fid] = calloc(GLYPH_CACHE_SLOTS, sizeof(GlyphEntry));
+    }
+
+    GlyphEntry *slot = NULL;
+    if (d->glyphs[fid]) {
+        const unsigned h = (unsigned)((cp * 2654435761u) % GLYPH_CACHE_SLOTS);
+        for (unsigned i = 0; i < GLYPH_CACHE_SLOTS; i++) {
+            GlyphEntry *e = &d->glyphs[fid][(h + i) % GLYPH_CACHE_SLOTS];
+            if (!e->used) {
+                /* Las entradas nunca se borran: el primer hueco libre corta
+                   el sondeo lineal sin riesgo de perder una clave. */
+                slot = e;
+                break;
+            }
+            if (e->codepoint == cp) return e;
+        }
+    }
+    if (!slot) slot = &d->scratch;
+
+    FT_Face face = d->faces[fid];
+    if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) return NULL;
+    FT_GlyphSlot g = face->glyph;
+    FT_Bitmap *bm = &g->bitmap;
+
+    const size_t need = (bm->rows > 0 && bm->pitch > 0)
+                            ? (size_t)bm->rows * (size_t)bm->pitch
+                            : 1;
+    if (slot->bitmap_cap < need) {
+        uint8_t *nb = realloc(slot->bitmap, need);
+        if (!nb) return NULL;
+        slot->bitmap = nb;
+        slot->bitmap_cap = need;
+    }
+    if (bm->buffer && need > 1) {
+        memcpy(slot->bitmap, bm->buffer, (size_t)bm->rows * (size_t)bm->pitch);
+    } else {
+        slot->bitmap[0] = 0;
+    }
+
+    slot->used = true;
+    slot->codepoint = cp;
+    slot->bitmap_left = g->bitmap_left;
+    slot->bitmap_top = g->bitmap_top;
+    slot->width = (int)bm->width;
+    slot->rows = (int)bm->rows;
+    slot->pitch = (int)bm->pitch;
+    slot->pixel_mode = (unsigned)bm->pixel_mode;
+    slot->advance_x = (long)g->advance.x;
+    return slot;
+}
+
 static int oled_text_width(OLEDDisplay *d, FontId fid, const char *text) {
     if (!d->ft_ok || !d->faces[fid]) {
         int scale = fallback_font_scale(fid);
@@ -532,14 +631,12 @@ static int oled_text_width(OLEDDisplay *d, FontId fid, const char *text) {
         }
         return chars * 6 * scale;
     }
-    FT_Face face = d->faces[fid];
     int width = 0;
     const char *p = text;
     while (*p) {
         uint32_t cp = utf8_next(&p);
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) == 0) {
-            width += (int)(face->glyph->advance.x >> 6);
-        }
+        GlyphEntry *gl = glyph_get(d, fid, cp);
+        if (gl) width += (int)(gl->advance_x >> 6);
     }
     return width;
 }
@@ -577,31 +674,31 @@ static void oled_draw_text(OLEDDisplay *d, FontId fid, int x, int y, const char 
 
     while (*p) {
         uint32_t cp = utf8_next(&p);
-        if (FT_Load_Char(face, cp, FT_LOAD_RENDER) != 0) continue;
-        FT_GlyphSlot g = face->glyph;
-        FT_Bitmap *bm = &g->bitmap;
-        int gx = pen_x + g->bitmap_left;
-        int gy = baseline_y - g->bitmap_top;
+        GlyphEntry *gl = glyph_get(d, fid, cp);
+        if (!gl) continue;
+        const int gx = pen_x + gl->bitmap_left;
+        const int gy = baseline_y - gl->bitmap_top;
 
-        if (bm->pixel_mode == FT_PIXEL_MODE_GRAY) {
-            for (int r = 0; r < (int)bm->rows; r++) {
-                for (int c = 0; c < (int)bm->width; c++) {
-                    if (bm->buffer[r * bm->pitch + c] >= 110) {
+        if (gl->pixel_mode == FT_PIXEL_MODE_GRAY) {
+            for (int r = 0; r < gl->rows; r++) {
+                const uint8_t *row = gl->bitmap + (size_t)r * (size_t)gl->pitch;
+                for (int c = 0; c < gl->width; c++) {
+                    if (row[c] >= 110) {
                         oled_pixel(d, gx + c, gy + r, true);
                     }
                 }
             }
-        } else if (bm->pixel_mode == FT_PIXEL_MODE_MONO) {
-            for (int r = 0; r < (int)bm->rows; r++) {
-                for (int c = 0; c < (int)bm->width; c++) {
-                    uint8_t byte = bm->buffer[r * bm->pitch + (c >> 3)];
-                    if (byte & (0x80 >> (c & 7))) {
+        } else if (gl->pixel_mode == FT_PIXEL_MODE_MONO) {
+            for (int r = 0; r < gl->rows; r++) {
+                const uint8_t *row = gl->bitmap + (size_t)r * (size_t)gl->pitch;
+                for (int c = 0; c < gl->width; c++) {
+                    if (row[c >> 3] & (0x80 >> (c & 7))) {
                         oled_pixel(d, gx + c, gy + r, true);
                     }
                 }
             }
         }
-        pen_x += (int)(g->advance.x >> 6);
+        pen_x += (int)(gl->advance_x >> 6);
     }
 }
 
@@ -627,21 +724,27 @@ static void oled_truncate(OLEDDisplay *d, FontId fid, const char *src, char *dst
 
 static void oled_flush(OLEDDisplay *d, bool force) {
     if (d->i2c_fd < 0) return;
-    if (!force && d->has_last_fb && memcmp(d->fb, d->last_fb, sizeof(d->fb)) == 0) {
+    if (d->width <= 0 || d->width > OLED_MAX_WIDTH || d->pages <= 0) return;
+
+    const size_t fb_len = (size_t)d->width * (size_t)d->pages;
+    if (!force && d->has_last_fb && memcmp(d->fb, d->last_fb, fb_len) == 0) {
         return;
     }
-    const uint8_t addr_cmds[] = {0x21, 0x00, 0x7F, 0x22, 0x00, 0x07};
+    const uint8_t addr_cmds[] = {
+        0x21, 0x00, (uint8_t)(d->width - 1),
+        0x22, 0x00, (uint8_t)(d->pages - 1)
+    };
     if (ssd1306_cmds(d->i2c_fd, addr_cmds, sizeof(addr_cmds)) < 0) return;
 
-    uint8_t pkt[129];
+    uint8_t pkt[OLED_MAX_WIDTH + 1];
     pkt[0] = 0x40;
-    for (int page = 0; page < 8; page++) {
-        memcpy(pkt + 1, d->fb + page * 128, 128);
-        if (write(d->i2c_fd, pkt, sizeof(pkt)) != (ssize_t)sizeof(pkt)) {
+    for (int page = 0; page < d->pages; page++) {
+        memcpy(pkt + 1, d->fb + (size_t)page * (size_t)d->width, (size_t)d->width);
+        if (write(d->i2c_fd, pkt, (size_t)d->width + 1) != (ssize_t)d->width + 1) {
             return;
         }
     }
-    memcpy(d->last_fb, d->fb, sizeof(d->fb));
+    memcpy(d->last_fb, d->fb, fb_len);
     d->has_last_fb = true;
 }
 
@@ -751,6 +854,7 @@ static void oled_shutdown(OLEDDisplay *d) {
         FT_Done_FreeType(d->ft);
         d->ft_ok = false;
     }
+    glyph_cache_free(d);
 }
 
 static void oled_draw_icon(OLEDDisplay *d, const char *tipo, int cx, int cy, int size) {
@@ -1140,6 +1244,7 @@ static void mpd_add_random_library(MPDController *m) {
 /* ------------------------------------------------------------------------- */
 typedef struct {
     char config_path[MAX_PATH_LEN];
+    char fifo_path[MAX_PATH_LEN];
     int num_bars;
     int latest_bars[MAX_BARS];
     pid_t pid;
@@ -1157,6 +1262,7 @@ typedef struct {
 static void cava_init(CAVAManager *c, const AppConfig *cfg) {
     memset(c, 0, sizeof(*c));
     snprintf(c->config_path, sizeof(c->config_path), "%s", cfg->cava_config);
+    snprintf(c->fifo_path, sizeof(c->fifo_path), "%s", cfg->cava_fifo);
     c->num_bars = cfg->cava_num_bars;
     c->pid = -1;
     c->pipe_fd = -1;
@@ -1169,6 +1275,11 @@ static void cava_init(CAVAManager *c, const AppConfig *cfg) {
         log_msg("WARN: binario 'cava' no encontrado en PATH; visualizador deshabilitado");
     } else if (!has_cfg) {
         log_msg("WARN: config CAVA no encontrada en '%s'; visualizador deshabilitado", c->config_path);
+    } else if (access(c->fifo_path, F_OK) != 0) {
+        /* Sin FIFO CAVA arranca pero no lee nada: las barras se quedan a cero.
+           MPD lo crea al abrir la salida fifo, así que solo se avisa. */
+        log_msg("WARN: FIFO '%s' no existe; el visualizador se verá a cero hasta que MPD lo cree",
+                c->fifo_path);
     }
 }
 
@@ -1368,6 +1479,9 @@ static void sound_play_clip(SoundPlayer *sp, const char *name) {
     waitpid(pid, &st, 0);
 }
 
+/* Pausa MPD para que la locución se entienda y la reanuda cuando la cola queda
+   vacía. Solo se reanuda si la pausa la puso este hilo: si MPD ya estaba en
+   pausa (decisión del usuario) no se toca. */
 static void *sound_worker(void *arg) {
     SoundPlayer *sp = (SoundPlayer *)arg;
     bool paused_by_me = false;
@@ -1375,24 +1489,7 @@ static void *sound_worker(void *arg) {
     while (1) {
         pthread_mutex_lock(&sp->lock);
         while (sp->q_len == 0 && !sp->stop) {
-            if (paused_by_me) {
-                struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_nsec += 150000000L;
-                if (ts.tv_nsec >= 1000000000L) {
-                    ts.tv_sec += 1;
-                    ts.tv_nsec -= 1000000000L;
-                }
-                int rc = pthread_cond_timedwait(&sp->cond, &sp->lock, &ts);
-                if (rc == ETIMEDOUT && sp->q_len == 0 && !sp->stop) {
-                    pthread_mutex_unlock(&sp->lock);
-                    mpd_simple_cmd(sp->mpd, "play");
-                    paused_by_me = false;
-                    pthread_mutex_lock(&sp->lock);
-                }
-            } else {
-                pthread_cond_wait(&sp->cond, &sp->lock);
-            }
+            pthread_cond_wait(&sp->cond, &sp->lock);
         }
         if (sp->stop) {
             pthread_mutex_unlock(&sp->lock);
@@ -1415,15 +1512,20 @@ static void *sound_worker(void *arg) {
             sound_play_clip(sp, item.clips[i]);
         }
 
+        /* La reanudación se decide con la cola bajo el mutex, así una locución
+           encolada durante la reproducción no se queda sin su pausa. */
         pthread_mutex_lock(&sp->lock);
         bool empty_now = (sp->q_len == 0);
         pthread_mutex_unlock(&sp->lock);
-        if (paused_by_me && empty_now && !sp->stop) {
-            sleep_sec(0.15);
+
+        if (paused_by_me && empty_now) {
             mpd_simple_cmd(sp->mpd, "play");
             paused_by_me = false;
         }
     }
+
+    /* Al parar el servicio no se deja MPD en pausa por nuestra culpa. */
+    if (paused_by_me) mpd_simple_cmd(sp->mpd, "play");
     return NULL;
 }
 
@@ -1731,25 +1833,34 @@ static void net_get_type(char *out, size_t sz) {
 }
 
 static void net_get_ip(char *out, size_t sz) {
-    int s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s >= 0) {
-        struct sockaddr_in dst;
-        memset(&dst, 0, sizeof(dst));
-        dst.sin_family = AF_INET;
-        dst.sin_port = htons(80);
-        inet_pton(AF_INET, "8.8.8.8", &dst.sin_addr);
-        if (connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0) {
-            struct sockaddr_in local;
-            socklen_t len = sizeof(local);
-            if (getsockname(s, (struct sockaddr *)&local, &len) == 0) {
-                inet_ntop(AF_INET, &local.sin_addr, out, (socklen_t)sz);
-                close(s);
-                return;
-            }
-        }
-        close(s);
+    char prefer[64];
+    net_get_type(prefer, sizeof(prefer));
+
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0) {
+        snprintf(out, sz, "Sin red");
+        return;
     }
-    snprintf(out, sz, "Sin red");
+
+    char fallback[INET_ADDRSTRLEN] = "";
+    for (const struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+        char ip[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr,
+                       ip, sizeof(ip))) {
+            continue;
+        }
+        if (strncmp(ip, "169.254.", 8) == 0) continue;  /* link-local: sin DHCP */
+        if (strcmp(ifa->ifa_name, prefer) == 0) {
+            snprintf(out, sz, "%s", ip);
+            freeifaddrs(ifap);
+            return;
+        }
+        if (!fallback[0]) snprintf(fallback, sizeof(fallback), "%s", ip);
+    }
+    freeifaddrs(ifap);
+    snprintf(out, sz, "%s", fallback[0] ? fallback : "Sin red");
 }
 
 /* ------------------------------------------------------------------------- */
