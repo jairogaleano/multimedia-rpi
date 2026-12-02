@@ -187,7 +187,11 @@ audio_output {
 
 ## Configuración CAVA
 
-En `/home/plex/.config/cava/config` (hay una plantilla en `cava_config`):
+En `/home/plex/.config/cava/config`. El fichero `cava_config` del repo es la
+plantilla **autoritativa**: el desplegado en la Pi es byte-idéntico (497 B,
+md5 `b73881e3a13f075963c8f1e964bfccd8`). Copiarlo con
+`sudo install -m 664 -o plex -g plex cava_config /home/plex/.config/cava/config`
+y reiniciar la reproducción (CAVA se relanza solo).
 
 ```ini
 [general]
