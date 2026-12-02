@@ -50,8 +50,10 @@ aparte (~23 % de un núcleo).
 - **Caché de glifos FreeType**: cada carácter se rasteriza **una sola vez** y se
   reutiliza (tabla hash con *open addressing*). Esto también hace que
   `oled_truncate()` no vuelva a rasterizar cada prefijo candidato.
-- **CAVA on-demand**: solo arranca cuando MPD reproduce. Sin música, ~0 % de CPU;
-  con música, ~23 % (el propio CAVA). Se reinicia solo si muere.
+- **CAVA on-demand**: solo arranca cuando MPD reproduce y se mantiene vivo durante
+  las páginas de información (sigue drenando el FIFO; ver §CAVA y el FIFO). Sin
+  música, ~0 % de CPU; con música, ~23 % (el propio CAVA). Se reinicia solo si
+  muere.
 - **Configuración centralizada** en `config.yaml` (GPIO, UI, MPD, CAVA, menú).
 - **Arranque tolerante a fallos**: si falta I2C, GPIO, `mpg123`, `cava`, la fuente
   o el FIFO, se registra un `WARN` y el resto sigue funcionando.
@@ -233,7 +235,44 @@ noise_reduction = 15
 5 = 1.25
 ```
 
-CAVA solo se lanza cuando MPD reproduce, y se para cuando se pausa o termina.
+CAVA solo se lanza cuando MPD reproduce, y se para **10 s después** de que la
+reproducción se pause o termine (margen para un play/pause rápido).
+
+## CAVA y el FIFO: por qué no se para en la fase de info
+
+Parar CAVA mientras MPD sigue reproduciendo **desincroniza el visualizador**, y no
+por culpa de CAVA:
+
+- El FIFO de MPD (`/tmp/mpd.fifo`) lo escribe la salida `fifo` de MPD y lo lee CAVA.
+  Nadie más lo consume.
+- Si CAVA no está leyendo, el pipe se llena hasta su tope (**64 KiB ≈ 0,37 s** de
+  audio a 44,1 kHz 16 bit estéreo = 176 400 B/s).
+- Con el pipe lleno, la salida fifo de MPD **no bloquea**: ante `EAGAIN` descarta
+  audio (`Play()` → `Cancel()` en `FifoOutputPlugin.cxx`). La salida ALSA sigue
+  sonando, así que el audio avanza pero el FIFO se queda atrás.
+- Al relanzar CAVA, lee un flujo que está ~N segundos por detrás de lo que suena, y
+  **no se resincroniza nunca**: el retraso se acumula en cada ronda (60 s de barras
+  + 6 × 4 s de info ≈ 84 s; la fase de info descarta ~23,6 s).
+
+Por eso el ciclo de páginas mantiene CAVA vivo: es la única forma de que el FIFO no
+se desborde. Medido con un sondeo no invasivo del FIFO
+(`open(O_RDONLY|O_NONBLOCK)` + `ioctl(FIONREAD)` + `close`, sin `read`):
+
+| Fase | CAVA | Ocupación del FIFO (min / media / máx) | Muestras |
+|---|---|---|---|
+| barras (antes) | corriendo | 0 / 938 / 4 024 B | 235 |
+| info (antes del fix) | **parado** | 8 048 / 34 229 / **64 384 B** | 79 |
+| 200 s completos (después del fix) | **siempre vivo** | 0 / 1 005 / **4 024 B** | 329 |
+
+Antes del fix la fase de info se quedaba con el pipe lleno (máximo 64 384 B, el
+tope) en todas las muestras. Con CAVA drenando también en info, las **329
+muestras** de una vuelta de 200 s se quedan en el régimen de la fase de barras
+(peor caso 4 024 B ≈ 23 ms) y el visualizador no deriva.
+
+Cuando la reproducción se para o se pausa, CAVA **no** se mata al instante: se
+espera un margen de `CAVA_STOP_GRACE_SECONDS` (10 s) por si es un salto de
+pista, y solo entonces se detiene. Al reanudar vuelve dentro del ciclo de
+comprobación de MPD (5 s).
 
 ## Generar sonidos TTS
 

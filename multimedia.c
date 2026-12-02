@@ -55,6 +55,12 @@
 #define SOUND_QUEUE_CAP 16
 #define SOUND_MAX_CLIPS 4
 
+/* Margen que CAVA sigue vivo tras pausar/parar MPD antes de apagarlo.
+   Mientras MPD reproduce, CAVA debe estar SIEMPRE leyendo /tmp/mpd.fifo:
+   si no se drena, el pipe se llena (64 KB ≈ 0,37 s) y la salida fifo de MPD
+   descarta audio en silencio, dejando el visualizador atrás respecto al audio. */
+#define CAVA_STOP_GRACE_SECONDS 10.0
+
 /* OLED SSD1306: 128x64 como maximo (framebuffer estatico de 1024 B). */
 #define OLED_MAX_WIDTH 128
 #define OLED_MAX_PAGES 8
@@ -2091,6 +2097,7 @@ typedef struct {
     double last_mpd_check;
     double last_render;
     bool music_playing;
+    double pause_since;
 } MultimediaApp;
 
 static void reset_mpd_scroll(OLEDDisplay *d) {
@@ -2243,36 +2250,55 @@ static void app_tick(MultimediaApp *app, double now) {
             reset_mpd_scroll(&app->oled);
             if (nuevo) {
                 app->phase_bars = true;
+                app->pause_since = 0.0;
                 cava_start(&app->cava);
             } else {
                 app->phase_bars = false;
-                cava_stop(&app->cava);
+                /* No se apaga CAVA de inmediato: ver el bloque de abajo. */
+                app->pause_since = now;
             }
         }
         app->last_mpd_check = now;
     }
 
-    if (app->phase_bars && app->music_playing) {
+    /* CAVA vive mientras MPD reproduce, también durante las páginas de info:
+       así /tmp/mpd.fifo se drena de forma continua y MPD no descarta audio al
+       llenarse el pipe. Ese descarte era la causa de que el visualizador se
+       quedara ~24 s atrás por cada vuelta de páginas (60 s barras + 24 s info). */
+    if (app->music_playing) {
+        app->pause_since = 0.0;
         if (cava_is_dead(&app->cava)) {
             cava_stop(&app->cava);
         }
         if (!atomic_load(&app->cava.running)) {
             cava_start(&app->cava);
         }
+    } else if (atomic_load(&app->cava.running)) {
+        /* Parado o en pausa: se mantiene un margen para no reiniciar CAVA por
+           microcortes; pasado el margen se apaga (ahorra ~23 % de un núcleo). */
+        if (app->pause_since <= 0.0) {
+            app->pause_since = now;
+        } else if ((now - app->pause_since) >= CAVA_STOP_GRACE_SECONDS) {
+            cava_stop(&app->cava);
+            app->pause_since = 0.0;
+        }
+    }
+
+    if (app->phase_bars && app->music_playing) {
         if ((now - app->phase_start) >= (double)app->cfg.ui_bars_seconds) {
             app->phase_bars = false;
             app->phase_start = now;
             app->page_idx = 0;
             app->last_page_change = now;
             reset_mpd_scroll(&app->oled);
-            cava_stop(&app->cava);
+            /* CAVA NO se detiene aquí: sigue drenando el FIFO mientras MPD
+               reproduce, aunque la OLED muestre páginas de información. */
         }
     } else {
         double info_dur = (double)(app->cfg.ui_info_seconds_per_page * 6);
         if (app->music_playing && (now - app->phase_start) >= info_dur) {
             app->phase_bars = true;
             app->phase_start = now;
-            cava_start(&app->cava);
         } else if ((now - app->last_page_change) >= (double)app->cfg.ui_info_seconds_per_page) {
             app->page_idx = (app->page_idx + 1) % 6;
             app->last_page_change = now;
