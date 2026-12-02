@@ -4,8 +4,10 @@ Un único proceso en **C11** controla **pantalla OLED SSD1306 + botones GPIO + M
 y el visualizador **CAVA**, sustituyendo los dos proyectos Python separados
 anteriores (`oled_unified.py` y `mpd-buttons.py`) y sus dos servicios systemd.
 
-Consumo real en producción: **~1,8 MB de RSS** y **~3 % de un núcleo** (medido con
-`systemctl status multimedia.service`, 48 min de CPU en 26 h).
+Consumo real en producción (medido en la Pi, 2026-12-02): **~4,3 MB de RSS** y
+**~1,3 % de un núcleo** en reposo (los ~2,5 MB extra frente a la versión sin caché
+son la tabla de glifos FreeType). Con música suena además CAVA, que es un proceso
+aparte (~23 % de un núcleo).
 
 ## Arquitectura
 
@@ -34,7 +36,7 @@ Consumo real en producción: **~1,8 MB de RSS** y **~3 % de un núcleo** (medido
 
 | Aspecto | Versión Python | Versión C |
 |---------|----------------|-----------|
-| RAM | ~20-30 MB | **~1,8 MB** |
+| RAM | ~20-30 MB | **~4,3 MB** |
 | Dependencias | `adafruit-blinka`, `pillow`, `pyyaml`, `psutil`… | `libfreetype` |
 | Arranque | intérprete + imports | inmediato |
 | Fallos de librería | excepción Python | `WARN` y sigue |
