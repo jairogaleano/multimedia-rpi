@@ -193,8 +193,8 @@ audio_output {
 ## Configuración CAVA
 
 En `/home/plex/.config/cava/config`. El fichero `cava_config` del repo es la
-plantilla **autoritativa**: el desplegado en la Pi es byte-idéntico (497 B,
-md5 `b73881e3a13f075963c8f1e964bfccd8`). Copiarlo con
+plantilla **autoritativa**: el desplegado en la Pi es byte-idéntico (450 B,
+md5 `1e2aa7dd74000b17bf79882a4cb3c45b`). Copiarlo con
 `sudo install -m 664 -o plex -g plex cava_config /home/plex/.config/cava/config`
 y reiniciar la reproducción (CAVA se relanza solo).
 
@@ -218,6 +218,7 @@ channels = 2
 method = raw
 channels = mono
 mono_option = average
+reverse = 0
 raw_target = /dev/stdout
 data_format = ascii
 ascii_max_range = 62
@@ -226,13 +227,8 @@ frame_delimiter = 10
 
 [smoothing]
 noise_reduction = 15
-
-[eq]
-1 = 1.1
-2 = 0.8
-3 = 0.8
-4 = 1.0
-5 = 1.25
+monstercat = 0
+waves = 0
 ```
 
 CAVA solo se lanza cuando MPD reproduce, y se para **10 s después** de que la

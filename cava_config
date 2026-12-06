@@ -28,10 +28,3 @@ frame_delimiter = 10
 noise_reduction = 15
 monstercat = 0
 waves = 0
-
-[eq]
-1 = 1.1
-2 = 0.8
-3 = 0.8
-4 = 1.0
-5 = 1.25
