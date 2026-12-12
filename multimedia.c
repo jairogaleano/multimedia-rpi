@@ -61,6 +61,10 @@
    descarta audio en silencio, dejando el visualizador atrás respecto al audio. */
 #define CAVA_STOP_GRACE_SECONDS 10.0
 
+/* Tiempo de inactividad (sin musica) antes de apagar la OLED.
+   0 = desactivado (pantalla siempre encendida). */
+#define OLED_IDLE_DEFAULT_SECONDS 600
+
 /* OLED SSD1306: 128x64 como maximo (framebuffer estatico de 1024 B). */
 #define OLED_MAX_WIDTH 128
 #define OLED_MAX_PAGES 8
@@ -132,6 +136,7 @@ typedef struct {
     int oled_width;
     int oled_height;
     int oled_bus;
+    int oled_idle_seconds;
 
     int gpio_black;
     int gpio_white;
@@ -221,6 +226,7 @@ static void config_init_defaults(AppConfig *cfg, const char *base_dir) {
     cfg->oled_width = 128;
     cfg->oled_height = 64;
     cfg->oled_bus = 1;
+    cfg->oled_idle_seconds = OLED_IDLE_DEFAULT_SECONDS;
 
     cfg->gpio_black = 17;
     cfg->gpio_white = 27;
@@ -324,6 +330,7 @@ static void config_load_yaml(AppConfig *cfg, const char *path) {
             else if (strcmp(key, "width") == 0) cfg->oled_width = atoi(val);
             else if (strcmp(key, "height") == 0) cfg->oled_height = atoi(val);
             else if (strcmp(key, "i2c_bus") == 0) cfg->oled_bus = atoi(val);
+            else if (strcmp(key, "idle_seconds") == 0) cfg->oled_idle_seconds = atoi(val);
         } else if (strcmp(section, "gpio") == 0) {
             if (strcmp(key, "btn_black") == 0) cfg->gpio_black = atoi(val);
             else if (strcmp(key, "btn_white") == 0) cfg->gpio_white = atoi(val);
@@ -948,6 +955,14 @@ static void oled_shutdown(OLEDDisplay *d) {
         d->ft_ok = false;
     }
     glyph_cache_free(d);
+}
+
+/* Enciende (on=true) o apaga (on=false) el panel OLED mediante comandos
+   SSD1306: 0xAF = display ON, 0xAE = display OFF. No toca el framebuffer,
+   asi que al volver a encender se recupera lo ultimo que se haya dibujado. */
+static void oled_display_power(OLEDDisplay *d, bool on) {
+    if (d->i2c_fd < 0) return;
+    ssd1306_cmd(d->i2c_fd, on ? 0xAF : 0xAE);
 }
 
 static void oled_draw_icon(OLEDDisplay *d, const char *tipo, int cx, int cy, int size) {
@@ -2351,6 +2366,8 @@ typedef struct {
     double last_render;
     bool music_playing;
     double pause_since;
+    bool oled_off;
+    double idle_since;
 } MultimediaApp;
 
 static void reset_mpd_scroll(OLEDDisplay *d) {
@@ -2455,6 +2472,13 @@ static void app_on_gpio(GPIOEvent evt, void *ctx) {
     MultimediaApp *app = (MultimediaApp *)ctx;
     log_msg("GPIO evento: %d (estado=%d)", (int)evt, (int)app->state);
 
+    /* Cualquier pulsacion reactiva la pantalla y reinicia el contador de inactividad */
+    if (app->oled_off) {
+        oled_display_power(&app->oled, true);
+        app->oled_off = false;
+    }
+    app->idle_since = 0.0;
+
     switch (evt) {
         case GPIO_EVT_BLACK_SHORT:
             if (app->state == APP_VOLUMEN) {
@@ -2539,6 +2563,7 @@ static void app_on_gpio(GPIOEvent evt, void *ctx) {
 }
 
 static void app_render(MultimediaApp *app, double now) {
+    if (app->oled_off) return;
     if (now < app->oled.override_until) return;
 
     double interval;
@@ -2589,6 +2614,12 @@ static void app_tick(MultimediaApp *app, double now) {
        quedara ~24 s atras por cada vuelta de paginas. */
     if (app->music_playing) {
         app->pause_since = 0.0;
+        /* Reactivar pantalla si estaba apagada por inactividad */
+        if (app->oled_off) {
+            oled_display_power(&app->oled, true);
+            app->oled_off = false;
+        }
+        app->idle_since = 0.0;
         if (cava_is_dead(&app->cava)) {
             cava_stop(&app->cava);
         }
@@ -2603,6 +2634,16 @@ static void app_tick(MultimediaApp *app, double now) {
         } else if ((now - app->pause_since) >= CAVA_STOP_GRACE_SECONDS) {
             cava_stop(&app->cava);
             app->pause_since = 0.0;
+        }
+    }
+
+    /* Apagado de OLED por inactividad prolongada sin musica.
+       Se cuenta desde que MPD dejo de reproducir (pause/stop). */
+    if (app->cfg.oled_idle_seconds > 0 && !app->music_playing && app->pause_since > 0.0 && !app->oled_off) {
+        if ((now - app->pause_since) >= (double)app->cfg.oled_idle_seconds) {
+            oled_display_power(&app->oled, false);
+            app->oled_off = true;
+            log_msg("OLED apagada por inactividad (%.0f s sin musica)", (double)app->cfg.oled_idle_seconds);
         }
     }
 

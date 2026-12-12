@@ -98,6 +98,15 @@ sudo systemctl daemon-reload
 ## Configuración (`config.yaml`)
 
 ```yaml
+oled:
+  i2c_address: 0x3C
+  width: 128
+  height: 64
+  i2c_bus: 1
+  # Tiempo de inactividad (sin musica) antes de apagar la OLED, en segundos.
+  # 600 = 10 minutos. Pon 0 para dejarla siempre encendida.
+  idle_seconds: 600
+
 gpio:
   btn_black: 17   # Play/Pausa · Menú
   btn_white: 27   # Anterior · Volumen directo
@@ -122,6 +131,16 @@ cava:
 ```
 
 > **Nota:** si el botón rojo no está físicamente en GPIO 5 (pin 29), cambia `btn_red` en `config.yaml` antes de compilar.
+
+### Apagado automático de la OLED por inactividad
+
+Cuando MPD deja de reproducir (pausa o stop), se inicia un contador de inactividad. Si transcurre `idle_seconds` sin que vuelva a sonar música, la pantalla OLED se apaga (comando SSD1306 `0xAE`, display OFF) para ahorrar energía. El framebuffer se conserva, así que al volver a encenderse se recupera lo último que se mostró.
+
+La pantalla se enciende automáticamente y el contador se reinicia cuando:
+- MPD vuelve a reproducir (`play`).
+- Se presiona **cualquier botón** GPIO (negro, blanco o rojo).
+
+Puedes desactivar este comportamiento poniendo `idle_seconds: 0` en `config.yaml` (pantalla siempre encendida, como antes).
 
 ---
 
