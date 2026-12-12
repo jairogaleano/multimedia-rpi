@@ -5,12 +5,12 @@ oled:
   i2c_bus: 1
 
 gpio:
-  btn_black: 17
-  btn_white: 27
-  debounce: 0.15
+  btn_black: 17       # Arriba: Play/Pausa · Larga: Menú · Confirmar/Salir
+  btn_white: 27       # Abajo izq: Anterior / Bajar (-) · Larga: Volumen directo / Salir
+  btn_red: 5          # Abajo der (Pin 29 + Pin 25 GND): Siguiente / Subir (+) · Larga: Vista OLED
+  debounce: 0.12
   long_press: 1.0
-  min_press: 0.05
-  both_window: 0.20
+  min_press: 0.04
   poll_interval: 0.05
 
 mpd:
@@ -36,7 +36,6 @@ audio:
 
 cava:
   config: "/home/plex/.config/cava/config"
-  fifo: "/tmp/mpd.fifo"
   num_bars: 12
   ascii_max_range: 62
 
@@ -46,3 +45,4 @@ menu:
     - "Favoritos"
     - "Aleatorio todo"
     - "Volumen"
+    - "Detener"

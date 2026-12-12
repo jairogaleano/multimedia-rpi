@@ -1,315 +1,143 @@
-# Proyecto Multimedia Unificado — Raspberry Pi 3B
+# Multimedia Unificado (Raspberry Pi 3B) — versión revisada
 
-Un único proceso en **C11** controla **pantalla OLED SSD1306 + botones GPIO + MPD**
-y el visualizador **CAVA**, sustituyendo los dos proyectos Python separados
-anteriores (`oled_unified.py` y `mpd-buttons.py`) y sus dos servicios systemd.
+Controlador ligero en C (un único proceso, ~2-4 MB RAM) que gestiona en la
+Raspberry Pi:
 
-Consumo real en producción (medido en la Pi, 2026-12-02): **~4,3 MB de RSS** y
-**~1,3 % de un núcleo** en reposo (los ~2,5 MB extra frente a la versión sin caché
-son la tabla de glifos FreeType). Con música suena además CAVA, que es un proceso
-aparte (~23 % de un núcleo).
+- **Pantalla OLED SSD1306** por I2C (`/dev/i2c-1`, 128×64, dirección `0x3C`) con FreeType2.
+- **Botones GPIO** por `/dev/gpiochip0` (`<linux/gpio.h>`): 3 botones (negro, blanco, rojo).
+- **Cliente MPD** por socket TCP directo (sin subprocesos `mpc`).
+- **Visualizador CAVA** on-demand (se lanza y para automáticamente con la música).
+- **Sonidos TTS** (mpg123) en cola secuencial no bloqueante.
 
-## Arquitectura
+---
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  multimedia.service  (un solo proceso systemd)              │
-│                                                             │
-│  ┌─────────────┐  ┌─────────────┐  ┌──────────────────┐    │
-│  │  GPIO       │  │  MPD        │  │  OLED (SSD1306)  │    │
-│  │  17 negro   │  │  socket     │  │  barras CAVA +   │    │
-│  │  27 blanco  │  │  + mpc      │  │  páginas info    │    │
-│  └──────┬──────┘  └──────┬──────┘  └─────────┬────────┘    │
-│         │                │                   │             │
-│         └────────────────┼───────────────────┘             │
-│                          ▼                                 │
-│              Bucle principal (poll 50 ms)                  │
-│  - GPIO por ioctl GPIO_V2_GET_LINE_VALUES (uAPI v1)        │
-│  - Estado MPD (caché 5 s, bajo demanda)                    │
-│  - CAVA start/stop on-demand + auto-restart                │
-│  - Renderizado OLED con dirty flag (memcmp)                │
-│  - Hilo aparte para sonidos TTS (mpg123)                   │
-└─────────────────────────────────────────────────────────────┘
-```
+## Cambios de esta revisión
 
-### Por qué C y no Python
+### Interfaz de botones (3 botones)
 
-| Aspecto | Versión Python | Versión C |
-|---------|----------------|-----------|
-| RAM | ~20-30 MB | **~4,3 MB** |
-| Dependencias | `adafruit-blinka`, `pillow`, `pyyaml`, `psutil`… | `libfreetype` |
-| Arranque | intérprete + imports | inmediato |
-| Fallos de librería | excepción Python | `WARN` y sigue |
+| Botón | GPIO | Pulsación corta | Pulsación larga |
+|-------|------|-----------------|-----------------|
+| Negro | 17 | Play/Pausa | Entrar al menú |
+| Blanco | 27 | Anterior (track) | Entrar modo volumen directo (−5 / −10) |
+| Rojo | **5** (pin 29) | Siguiente (track) | Cambiar vista OLED |
 
-## Características
+En **menú**: negro = confirmar/salir opción · blanco = opción anterior · rojo = opción siguiente.  
+Ambos juntos (≤ 200 ms) = entrar/salir menú o salir del modo volumen.
 
-- **Un solo proceso**: GPIO, MPD, OLED y audio comparten estado en memoria, sin
-  ficheros intermedios ni IPC.
-- **Dirty flag en pantalla**: `oled_flush()` compara el framebuffer con el último
-  enviado (`memcmp`) y solo habla por I2C si cambió algo.
-- **Caché de glifos FreeType**: cada carácter se rasteriza **una sola vez** y se
-  reutiliza (tabla hash con *open addressing*). Esto también hace que
-  `oled_truncate()` no vuelva a rasterizar cada prefijo candidato.
-- **CAVA on-demand**: solo arranca cuando MPD reproduce y se mantiene vivo durante
-  las páginas de información (sigue drenando el FIFO; ver §CAVA y el FIFO). Sin
-  música, ~0 % de CPU; con música, ~23 % (el propio CAVA). Se reinicia solo si
-  muere.
-- **Configuración centralizada** en `config.yaml` (GPIO, UI, MPD, CAVA, menú).
-- **Arranque tolerante a fallos**: si falta I2C, GPIO, `mpg123`, `cava`, la fuente
-  o el FIFO, se registra un `WARN` y el resto sigue funcionando.
-- **Hardening de compilación**: PIE, `-fstack-protector-strong`,
-  `-D_FORTIFY_SOURCE=2`, `RELRO` + `BIND_NOW`.
+### Menú (5 opciones)
 
-## Hardware
+1. Radio HCJB  
+2. Favoritos  
+3. Aleatorio todo  
+4. Volumen  
+5. Detener  
 
-| Componente | Detalle |
-|------------|---------|
-| Pantalla | OLED SSD1306, I2C, 128×64 px, dirección `0x3C` |
-| Bus | I2C1 — GPIO 2 (SDA) / GPIO 3 (SCL) |
-| Botón negro | GPIO 17 (pin 11) + GND (pin 9) |
-| Botón blanco | GPIO 27 (pin 13) + GND (pin 20) |
-| Botón chasis | GPIO 3 — **deshabilitado** (conflicto con I2C) |
-| Audio | ALSA bcm2835 Headphones (hw:0,0) + FIFO `/tmp/mpd.fifo` |
+---
 
-Los dos botones necesitan **pull-up** (interno o externo); se configuran con
-`gpio=17=ip,pu` y `gpio=27=ip,pu` en `/boot/firmware/config.txt`.
+## Mejoras reintegradas del código anterior (desplegado en la RPi)
 
-## Mapa de botones
+Estas mejoras del código vigente se aplicaron sobre la nueva interfaz:
 
-| Contexto | Negro corto | Blanco corto | Blanco largo | Ambos juntos (≤200 ms) |
-|----------|-------------|--------------|--------------|------------------------|
-| Fuera de menú | play/pause toggle | siguiente | anterior | **entrar menú** |
-| En menú | confirmar opción | siguiente opción | anterior opción | **salir menú** |
-| Modo volumen | volumen +5 | volumen −5 | — | **salir modo vol** |
+| Mejora | Qué soluciona |
+|--------|---------------|
+| **CAVA keepalive** (`CAVA_STOP_GRACE_SECONDS = 10 s`) | Evita que el visualizador se desincronice ~24 s tras pausas/paradas: CAVA sigue drenando `/tmp/mpd.fifo` mientras MPD reproduce, incluso en las páginas de información de la OLED. |
+| **`atomic_bool`** (`CAVAManager.running`, `SoundPlayer.stop`) | Elimina la *data race* entre el hilo de sonido y el hilo principal. |
+| **Caché de glifos FreeType** (192 slots por fuente) | Menos CPU en la OLED al rasterizar texto repetidamente. |
+| **Acotado de geometría OLED** | `oled_width` / `oled_height` se validan desde `config.yaml` (máximo 128×64) para no desbordar el framebuffer estático (1024 B). |
+| **Hardening de compilación** | PIE, `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, `-Wl,-z,relro,-z,now`, `-Wformat=2 -Wshadow`. |
+| **Targets `install` / `install-service`** | Instalación limpia del binario, configuración y unit de systemd. |
 
-**Menú (ambos juntos):**
-1. Radio HCJB (`mpd.hcjb_url`)
-2. Favoritos (`mpd.favorite_artist`)
-3. Aleatorio todo (`add "biblioteca"` + `random 1`)
-4. Volumen (entra en modo volumen)
+---
 
-## Pantalla
+## Archivos del paquete
 
-Ciclo continuo: **60 s de barras CAVA** a pantalla completa y después **6 páginas
-de información**, 4 s cada una:
+| Archivo | Qué es |
+|---------|--------|
+| `multimedia.c` | Fuente C11 |
+| `config.yaml` | Configuración (OLED, GPIO, MPD, menú, sonidos, CAVA) |
+| `Makefile` | Compilación con `gcc`; targets `all`, `install`, `install-service`, `clean` |
+| `cava_config` | Configuración de CAVA (12 barras, rango ASCII 62, sin ecualizador) |
+| `multimedia.service` | Unit de systemd (`User=plex`, `Restart=always`) |
+| `gen_sounds.py` | Generador de sonidos MP3 (gTTS, español US ×1.5) |
+| `README.md` | Este archivo |
 
-| # | Página | Contenido |
-|---|--------|-----------|
-| 0 | Reloj | hora y fecha |
-| 1 | Red | interfaz, IP, tipo de conexión |
-| 2 | Sistema | CPU %, temperatura, RAM |
-| 3 | Uptime | tiempo encendido / carga |
-| 4 | Discos | uso de `/` y del SSD (`ui.ssd_mount_path`) |
-| 5 | MPD | artista y título (con scroll si no cabe) |
+---
 
-El título de MPD hace scroll horizontal si no entra en el ancho de la pantalla.
+## Compilación e instalación en la Raspberry Pi
 
-## Archivos del proyecto
-
-| Ruta | Descripción |
-|------|-------------|
-| `multimedia.c` | Código fuente completo (C11) |
-| `Makefile` | Compilación + hardening + `install` / `install-service` |
-| `config.yaml` | Configuración (GPIO, OLED, MPD, UI, audio, CAVA, menú) |
-| `cava_config` | Plantilla de configuración de CAVA (copiar a `~/.config/cava/config`) |
-| `gen_sounds.py` | Generador de sonidos MP3 con gTTS (español) |
-| `services/multimedia.service` | Unit de systemd |
-| `LICENSE` | MIT |
-| `legacy/main.py` | Implementación Python anterior — **histórico**, no se compila ni se instala |
-
-`sounds/` no está en el repo: lo crea `gen_sounds.py` (los MP3 se generan, no se
-versionan). `make install` también crea el directorio vacío.
-
-## Compilar e instalar
-
-### Dependencias en la Pi
-
+### Requisitos
 ```bash
-sudo apt install -y build-essential libfreetype-dev pkg-config
-sudo apt install -y cava mpg123 i2c-tools
+sudo apt install -y build-essential libfreetype-dev pkg-config mpg123 cava
 ```
 
-`i2c-tools` solo hace falta para diagnosticar el bus (`i2cdetect -y 1` debe
-mostrar `0x3C`).
-
-### Compilación
-
+### Compilar
 ```bash
-make            # genera ./multimedia
-sudo make install          # binario + config.yaml en /home/plex/Documentos/multimedia
-sudo make install-service  # unit en /etc/systemd/system + daemon-reload
+make
 ```
 
-`PREFIX` y `UNITDIR` son variables de make, por si se instala en otra ruta:
-
+### Instalar (requiere root)
 ```bash
-make install PREFIX=/opt/multimedia
+sudo make install        # binario + config.yaml + cava_config en /home/plex/Documentos/multimedia/
+sudo make install-service # unit de systemd en /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart multimedia.service
+sudo journalctl -u multimedia.service -f
 ```
 
-### Servicio
-
+### Desinstalar
 ```bash
-sudo systemctl enable --now multimedia.service
-systemctl status multimedia.service
-journalctl -u multimedia.service -f
+make clean
+sudo systemctl stop multimedia.service
+sudo systemctl disable multimedia.service
+sudo rm -f /etc/systemd/system/multimedia.service /home/plex/Documentos/multimedia/multimedia
+sudo systemctl daemon-reload
 ```
+
+---
 
 ## Configuración (`config.yaml`)
 
-| Sección | Claves |
-|---------|--------|
-| `oled` | `i2c_address`, `width`, `height`, `i2c_bus` |
-| `gpio` | `btn_black`, `btn_white`, `debounce`, `long_press`, `min_press`, `both_window`, `poll_interval` |
-| `mpd` | `host`, `port`, `hcjb_url`, `favorite_artist`, `library_path` |
-| `ui` | `bars_seconds`, `info_seconds_per_page`, `sleep_bars`, `sleep_info`, `sleep_mpd_scroll`, `ttl_mpd`, `check_mpd_interval`, `ssd_mount_path` |
-| `audio` | `sounds_dir`, `mpg123` |
-| `cava` | `config`, `fifo`, `num_bars`, `ascii_max_range` |
-| `menu` | `options` (lista) |
+```yaml
+gpio:
+  btn_black: 17   # Play/Pausa · Menú
+  btn_white: 27   # Anterior · Volumen directo
+  btn_red: 5      # Siguiente · Cambiar vista OLED (GPIO 5 = pin 29)
+  debounce: 0.12
+  long_press: 1.0
+  min_press: 0.04
+  poll_interval: 0.05
 
-## Configuración MPD (FIFO output para CAVA)
+mpd:
+  host: localhost
+  port: 6600
+  hcjb_url: "https://streamingecuador.net:8287/hcjb"
+  favorite_artist: "Mägo de Oz"
+  library_path: "biblioteca"
 
-En `/home/plex/.config/mpd/mpd.conf`:
-
-```ini
-audio_output {
-    type           "fifo"
-    name           "Visualizer FIFO"
-    path           "/tmp/mpd.fifo"
-    format         "44100:16:2"
-    buffer_time    "50000"
-    period_time    "12500"
-}
+cava:
+  config: "/home/plex/.config/cava/config"
+  fifo: "/tmp/mpd.fifo"
+  num_bars: 12
+  ascii_max_range: 62
 ```
 
-> **Sincronización visualizador/audio:** el `buffer_time`/`period_time` del FIFO
-> deben coincidir con los del output ALSA (50 ms / 12.5 ms). Si el FIFO tiene un
-> buffer mayor, las barras se desfasan respecto al sonido. Además se recomienda
-> `audio_buffer_size "2048"` y `buffer_before_play "2%"` en el `mpd.conf` global.
->
-> El FIFO lo crea MPD al abrir la salida. Si el servicio arranca antes que MPD,
-> el log avisa (`WARN: FIFO ... no existe`) y las barras se quedan a cero hasta
-> que MPD lo cree.
+> **Nota:** si el botón rojo no está físicamente en GPIO 5 (pin 29), cambia `btn_red` en `config.yaml` antes de compilar.
 
-## Configuración CAVA
+---
 
-En `/home/plex/.config/cava/config`. El fichero `cava_config` del repo es la
-plantilla **autoritativa**: el desplegado en la Pi es byte-idéntico (450 B,
-md5 `1e2aa7dd74000b17bf79882a4cb3c45b`). Copiarlo con
-`sudo install -m 664 -o plex -g plex cava_config /home/plex/.config/cava/config`
-y reiniciar la reproducción (CAVA se relanza solo).
-
-```ini
-[general]
-bars = 12
-framerate = 30
-autosens = 1
-sensitivity = 130
-lower_cutoff_freq = 50
-higher_cutoff_freq = 12000
-
-[input]
-method = fifo
-source = /tmp/mpd.fifo
-sample_rate = 44100
-sample_bits = 16
-channels = 2
-
-[output]
-method = raw
-channels = mono
-mono_option = average
-reverse = 0
-raw_target = /dev/stdout
-data_format = ascii
-ascii_max_range = 62
-bar_delimiter = 32
-frame_delimiter = 10
-
-[smoothing]
-noise_reduction = 15
-monstercat = 0
-waves = 0
-```
-
-CAVA solo se lanza cuando MPD reproduce, y se para **10 s después** de que la
-reproducción se pause o termine (margen para un play/pause rápido).
-
-## CAVA y el FIFO: por qué no se para en la fase de info
-
-Parar CAVA mientras MPD sigue reproduciendo **desincroniza el visualizador**, y no
-por culpa de CAVA:
-
-- El FIFO de MPD (`/tmp/mpd.fifo`) lo escribe la salida `fifo` de MPD y lo lee CAVA.
-  Nadie más lo consume.
-- Si CAVA no está leyendo, el pipe se llena hasta su tope (**64 KiB ≈ 0,37 s** de
-  audio a 44,1 kHz 16 bit estéreo = 176 400 B/s).
-- Con el pipe lleno, la salida fifo de MPD **no bloquea**: ante `EAGAIN` descarta
-  audio (`Play()` → `Cancel()` en `FifoOutputPlugin.cxx`). La salida ALSA sigue
-  sonando, así que el audio avanza pero el FIFO se queda atrás.
-- Al relanzar CAVA, lee un flujo que está ~N segundos por detrás de lo que suena, y
-  **no se resincroniza nunca**: el retraso se acumula en cada ronda (60 s de barras
-  + 6 × 4 s de info ≈ 84 s; la fase de info descarta ~23,6 s).
-
-Por eso el ciclo de páginas mantiene CAVA vivo: es la única forma de que el FIFO no
-se desborde. Medido con un sondeo no invasivo del FIFO
-(`open(O_RDONLY|O_NONBLOCK)` + `ioctl(FIONREAD)` + `close`, sin `read`):
-
-| Fase | CAVA | Ocupación del FIFO (min / media / máx) | Muestras |
-|---|---|---|---|
-| barras (antes) | corriendo | 0 / 938 / 4 024 B | 235 |
-| info (antes del fix) | **parado** | 8 048 / 34 229 / **64 384 B** | 79 |
-| 200 s completos (después del fix) | **siempre vivo** | 0 / 1 005 / **4 024 B** | 329 |
-
-Antes del fix la fase de info se quedaba con el pipe lleno (máximo 64 384 B, el
-tope) en todas las muestras. Con CAVA drenando también en info, las **329
-muestras** de una vuelta de 200 s se quedan en el régimen de la fase de barras
-(peor caso 4 024 B ≈ 23 ms) y el visualizador no deriva.
-
-Cuando la reproducción se para o se pausa, CAVA **no** se mata al instante: se
-espera un margen de `CAVA_STOP_GRACE_SECONDS` (10 s) por si es un salto de
-pista, y solo entonces se detiene. Al reanudar vuelve dentro del ciclo de
-comprobación de MPD (5 s).
-
-## Generar sonidos TTS
+## Estado de servicio
 
 ```bash
-pip3 install gTTS --break-system-packages
-python3 gen_sounds.py           # añade --force para regenerar todo
+sudo systemctl status multimedia.service      # estado, PID, reinicios
+sudo journalctl -u multimedia.service -f      # logs en vivo
+systemctl --failed                             # verificar 0 units fallidas
 ```
 
-Crea en `sounds/`: `menu.mp3`, `opcion_1`…`opcion_4.mp3`, `cargando_radio.mp3`,
-`cargando_musica.mp3`, `volumen_modo.mp3`, `saliendo.mp3`, `play.mp3`,
-`pausa.mp3`, `siguiente.mp3`, `anterior.mp3` y `vol_0.mp3`…`vol_100.mp3`
-(pasos de 5). Los sonidos son opcionales: sin ellos el servicio funciona igual,
-solo que sin locuciones.
+Consumo típico: **~4,3 MB RSS**, ~1,1–1,3 % de un núcleo en reposo, ~23 % solo mientras suena música (CAVA).
 
-## Uso manual (sin servicio)
+---
 
-```bash
-./multimedia            # desde el directorio que tenga config.yaml
-```
+## Rollback
 
-## Problemas conocidos
-
-| Síntoma | Causa / solución |
-|---------|------------------|
-| `fatal error: ft2build.h` | falta `libfreetype-dev` |
-| Pantalla en negro | `i2cdetect -y 1` sin `0x3C`; revisar I2C y el cableado |
-| Barras siempre a cero | MPD sin salida FIFO, o `/tmp/mpd.fifo` no existe |
-| Botones sin respuesta | falta el pull-up (`gpio=17=ip,pu`, `gpio=27=ip,pu`) |
-| El botón del chasis no hace nada | **a propósito**: GPIO 3 es SCL de I2C |
-
-## Conflicto GPIO 3 (chasis vs I2C)
-
-El botón integrado del chasis NComputing (GPIO 3 / pin 5) está **deshabilitado**
-porque GPIO 3 es SCL del bus I2C1, necesario para la OLED. Se optó por mantener
-la pantalla funcionando y usar solo los dos botones externos (GPIO 17 y 27).
-
-## Regla de oro
-
-No modificar nada dentro de `/home/plex/plex/`. Este proyecto vive en
-`/home/plex/Documentos/multimedia/`.
-
-## Licencia
-
-[MIT](LICENSE) © 2026 Jairo Galeano.
+Si algo falla, el código anterior está en:
+`/home/xairo/Proyectos/multimedia-rpi/multimedia.c.bak-original-20261211`

@@ -28,9 +28,9 @@
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
-#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,6 +64,7 @@
 /* OLED SSD1306: 128x64 como maximo (framebuffer estatico de 1024 B). */
 #define OLED_MAX_WIDTH 128
 #define OLED_MAX_PAGES 8
+#define GLYPH_CACHE_SLOTS 192
 
 /* ------------------------------------------------------------------------- */
 /* Utilidades de tiempo y log                                                */
@@ -134,6 +135,7 @@ typedef struct {
 
     int gpio_black;
     int gpio_white;
+    int gpio_red;
     double gpio_debounce;
     double gpio_long_press;
     double gpio_min_press;
@@ -222,9 +224,10 @@ static void config_init_defaults(AppConfig *cfg, const char *base_dir) {
 
     cfg->gpio_black = 17;
     cfg->gpio_white = 27;
-    cfg->gpio_debounce = 0.15;
+    cfg->gpio_red = 5;
+    cfg->gpio_debounce = 0.12;
     cfg->gpio_long_press = 1.0;
-    cfg->gpio_min_press = 0.05;
+    cfg->gpio_min_press = 0.04;
     cfg->gpio_both_window = 0.20;
     cfg->gpio_poll_interval = 0.05;
 
@@ -251,9 +254,9 @@ static void config_init_defaults(AppConfig *cfg, const char *base_dir) {
     cfg->cava_num_bars = 12;
     cfg->cava_ascii_max = 62;
 
-    const char *def_opts[] = {"Radio HCJB", "Favoritos", "Aleatorio todo", "Volumen"};
-    cfg->menu_count = 4;
-    for (int i = 0; i < 4; i++) {
+    const char *def_opts[] = {"Radio HCJB", "Favoritos", "Aleatorio todo", "Volumen", "Detener"};
+    cfg->menu_count = 5;
+    for (int i = 0; i < 5; i++) {
         snprintf(cfg->menu_options[i], sizeof(cfg->menu_options[i]), "%s", def_opts[i]);
     }
 }
@@ -324,6 +327,7 @@ static void config_load_yaml(AppConfig *cfg, const char *path) {
         } else if (strcmp(section, "gpio") == 0) {
             if (strcmp(key, "btn_black") == 0) cfg->gpio_black = atoi(val);
             else if (strcmp(key, "btn_white") == 0) cfg->gpio_white = atoi(val);
+            else if (strcmp(key, "btn_red") == 0) cfg->gpio_red = atoi(val);
             else if (strcmp(key, "debounce") == 0) cfg->gpio_debounce = atof(val);
             else if (strcmp(key, "long_press") == 0) cfg->gpio_long_press = atof(val);
             else if (strcmp(key, "min_press") == 0) cfg->gpio_min_press = atof(val);
@@ -355,6 +359,12 @@ static void config_load_yaml(AppConfig *cfg, const char *path) {
         }
     }
     fclose(f);
+    if (cfg->cava_num_bars < 1) cfg->cava_num_bars = 12;
+    if (cfg->cava_num_bars > MAX_BARS) cfg->cava_num_bars = MAX_BARS;
+    if (cfg->menu_count == 0) {
+        snprintf(cfg->menu_options[0], 64, "Radio HCJB");
+        cfg->menu_count = 1;
+    }
     /* El framebuffer es estatico (OLED_MAX_WIDTH x OLED_MAX_PAGES), asi que un
        width/height absurdo en el YAML desbordaria al dibujar. Se acota aqui. */
     if (cfg->oled_width < 1) cfg->oled_width = OLED_MAX_WIDTH;
@@ -363,12 +373,6 @@ static void config_load_yaml(AppConfig *cfg, const char *path) {
     if (cfg->oled_height > OLED_MAX_PAGES * 8) cfg->oled_height = OLED_MAX_PAGES * 8;
     cfg->oled_height = (cfg->oled_height / 8) * 8;
     if (cfg->oled_height < 8) cfg->oled_height = 8;
-    if (cfg->cava_num_bars < 1) cfg->cava_num_bars = 12;
-    if (cfg->cava_num_bars > MAX_BARS) cfg->cava_num_bars = MAX_BARS;
-    if (cfg->menu_count == 0) {
-        snprintf(cfg->menu_options[0], 64, "Radio HCJB");
-        cfg->menu_count = 1;
-    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -416,8 +420,8 @@ typedef struct {
     FT_Library ft;
     FT_Face faces[FONT_COUNT];
     bool ft_ok;
-    GlyphEntry *glyphs[FONT_COUNT];  /* tabla de caché por fuente (calloc) */
-    GlyphEntry scratch;              /* respaldo cuando la tabla está llena */
+    GlyphEntry *glyphs[FONT_COUNT];
+    GlyphEntry scratch;
 
     char mpd_scroll_text[MAX_STR_LEN];
     int mpd_scroll_width;
@@ -425,6 +429,9 @@ typedef struct {
     double mpd_scroll_last;
     bool mpd_scroll_done;
     double mpd_scroll_done_time;
+
+    double peak_bars[MAX_BARS];
+    double peak_last_ts;
 } OLEDDisplay;
 
 static int ssd1306_cmd(int fd, uint8_t cmd) {
@@ -483,20 +490,49 @@ static void oled_fill_rect(OLEDDisplay *d, int x, int y, int w, int h, bool on) 
     }
 }
 
-static void oled_draw_rect(OLEDDisplay *d, int x, int y, int w, int h) {
-    if (w <= 0 || h <= 0) return;
-    for (int xx = x; xx < x + w; xx++) {
-        oled_pixel(d, xx, y, true);
-        oled_pixel(d, xx, y + h - 1, true);
-    }
-    for (int yy = y; yy < y + h; yy++) {
-        oled_pixel(d, x, yy, true);
-        oled_pixel(d, x + w - 1, yy, true);
-    }
+static void oled_hline_color(OLEDDisplay *d, int x0, int x1, int y, bool on) {
+    for (int x = x0; x <= x1; x++) oled_pixel(d, x, y, on);
 }
 
 static void oled_hline(OLEDDisplay *d, int x0, int x1, int y) {
-    for (int x = x0; x <= x1; x++) oled_pixel(d, x, y, true);
+    oled_hline_color(d, x0, x1, y, true);
+}
+
+static void oled_dotted_hline(OLEDDisplay *d, int x0, int x1, int y) {
+    for (int x = x0; x <= x1; x += 2) oled_pixel(d, x, y, true);
+}
+
+static void oled_fill_round_rect(OLEDDisplay *d, int x, int y, int w, int h, int r, bool on) {
+    if (w <= 0 || h <= 0) return;
+    if (r <= 0) {
+        oled_fill_rect(d, x, y, w, h, on);
+        return;
+    }
+    for (int yy = 0; yy < h; yy++) {
+        int inset = 0;
+        if (yy == 0 || yy == h - 1) inset = (r >= 2) ? 2 : 1;
+        else if (r >= 3 && (yy == 1 || yy == h - 2)) inset = 1;
+        if (inset * 2 < w) {
+            oled_hline_color(d, x + inset, x + w - 1 - inset, y + yy, on);
+        }
+    }
+}
+
+static void oled_draw_round_rect(OLEDDisplay *d, int x, int y, int w, int h, int r) {
+    if (w <= 2 || h <= 2) return;
+    int ins = (r >= 2) ? 2 : 1;
+    oled_hline(d, x + ins, x + w - 1 - ins, y);
+    oled_hline(d, x + ins, x + w - 1 - ins, y + h - 1);
+    for (int yy = ins; yy < h - ins; yy++) {
+        oled_pixel(d, x, y + yy, true);
+        oled_pixel(d, x + w - 1, y + yy, true);
+    }
+    if (r >= 2) {
+        oled_pixel(d, x + 1, y + 1, true);
+        oled_pixel(d, x + w - 2, y + 1, true);
+        oled_pixel(d, x + 1, y + h - 2, true);
+        oled_pixel(d, x + w - 2, y + h - 2, true);
+    }
 }
 
 static void oled_fill_triangle(OLEDDisplay *d, int x0, int y0, int x1, int y1, int x2, int y2) {
@@ -578,15 +614,10 @@ static void glyph_cache_free(OLEDDisplay *d) {
     d->scratch.used = false;
 }
 
-/* Devuelve las métricas y la máscara ya rasterizada de `cp`, cacheando el
-   resultado. Puede devolver &d->scratch (sin cachear) si la tabla está llena
-   o no hay memoria: el llamador debe consumirlo antes del siguiente glifo. */
 static GlyphEntry *glyph_get(OLEDDisplay *d, FontId fid, uint32_t cp) {
     if (!d->ft_ok || !d->faces[fid]) return NULL;
 
     if (!d->glyphs[fid]) {
-        /* Si no hay memoria para la tabla, d->glyphs[fid] queda en NULL y se
-           rasteriza siempre sobre el scratch (más lento, pero correcto). */
         d->glyphs[fid] = calloc(GLYPH_CACHE_SLOTS, sizeof(GlyphEntry));
     }
 
@@ -596,8 +627,6 @@ static GlyphEntry *glyph_get(OLEDDisplay *d, FontId fid, uint32_t cp) {
         for (unsigned i = 0; i < GLYPH_CACHE_SLOTS; i++) {
             GlyphEntry *e = &d->glyphs[fid][(h + i) % GLYPH_CACHE_SLOTS];
             if (!e->used) {
-                /* Las entradas nunca se borran: el primer hueco libre corta
-                   el sondeo lineal sin riesgo de perder una clave. */
                 slot = e;
                 break;
             }
@@ -659,7 +688,45 @@ static int oled_text_width(OLEDDisplay *d, FontId fid, const char *text) {
     return width;
 }
 
-static void oled_draw_text_fallback(OLEDDisplay *d, FontId fid, int x, int y, const char *text) {
+static int oled_micro_width(const char *text) {
+    int chars = 0;
+    const char *p = text;
+    while (*p) {
+        utf8_next(&p);
+        chars++;
+    }
+    return chars > 0 ? (chars * 6 - 1) : 0;
+}
+
+static void oled_draw_micro_text(OLEDDisplay *d, int x, int y, const char *text, bool on) {
+    int pen_x = x;
+    const char *p = text;
+    while (*p) {
+        uint32_t cp = utf8_next(&p);
+        if (cp == 0xB0) cp = '*';
+        else if (cp == 0x25B2) cp = '^';
+        else if (cp == 0x25BC) cp = 'v';
+        else if (cp == 0xE1 || cp == 0xC1) cp = 'A';
+        else if (cp == 0xE9 || cp == 0xC9) cp = 'E';
+        else if (cp == 0xED || cp == 0xCD) cp = 'I';
+        else if (cp == 0xF3 || cp == 0xD3) cp = 'O';
+        else if (cp == 0xFA || cp == 0xDA) cp = 'U';
+        else if (cp == 0xF1 || cp == 0xD1) cp = 'N';
+        if (cp < 32 || cp > 126) cp = '?';
+        const uint8_t *glyph = FONT5X7[cp - 32];
+        for (int col = 0; col < 5; col++) {
+            uint8_t bits = glyph[col];
+            for (int row = 0; row < 7; row++) {
+                if (bits & (1U << row)) {
+                    oled_pixel(d, pen_x + col, y + row, on);
+                }
+            }
+        }
+        pen_x += 6;
+    }
+}
+
+static void oled_draw_text_fallback(OLEDDisplay *d, FontId fid, int x, int y, const char *text, bool on) {
     int scale = fallback_font_scale(fid);
     int pen_x = x;
     const char *p = text;
@@ -671,7 +738,7 @@ static void oled_draw_text_fallback(OLEDDisplay *d, FontId fid, int x, int y, co
             uint8_t bits = glyph[col];
             for (int row = 0; row < 7; row++) {
                 if (bits & (1U << row)) {
-                    oled_fill_rect(d, pen_x + col * scale, y + row * scale, scale, scale, true);
+                    oled_fill_rect(d, pen_x + col * scale, y + row * scale, scale, scale, on);
                 }
             }
         }
@@ -679,13 +746,15 @@ static void oled_draw_text_fallback(OLEDDisplay *d, FontId fid, int x, int y, co
     }
 }
 
-static void oled_draw_text(OLEDDisplay *d, FontId fid, int x, int y, const char *text) {
+static void oled_draw_text_color(OLEDDisplay *d, FontId fid, int x, int y, const char *text, bool on) {
     if (!d->ft_ok || !d->faces[fid]) {
-        oled_draw_text_fallback(d, fid, x, y, text);
+        oled_draw_text_fallback(d, fid, x, y, text, on);
         return;
     }
-    FT_Face face = d->faces[fid];
-    int ascender = (int)(face->size->metrics.ascender >> 6);
+    int ascender = 0;
+    if (d->ft_ok && d->faces[fid]) {
+        ascender = (int)(d->faces[fid]->size->metrics.ascender >> 6);
+    }
     int baseline_y = y + ascender;
     int pen_x = x;
     const char *p = text;
@@ -694,15 +763,15 @@ static void oled_draw_text(OLEDDisplay *d, FontId fid, int x, int y, const char 
         uint32_t cp = utf8_next(&p);
         GlyphEntry *gl = glyph_get(d, fid, cp);
         if (!gl) continue;
-        const int gx = pen_x + gl->bitmap_left;
-        const int gy = baseline_y - gl->bitmap_top;
+        int gx = pen_x + gl->bitmap_left;
+        int gy = baseline_y - gl->bitmap_top;
 
         if (gl->pixel_mode == FT_PIXEL_MODE_GRAY) {
             for (int r = 0; r < gl->rows; r++) {
                 const uint8_t *row = gl->bitmap + (size_t)r * (size_t)gl->pitch;
                 for (int c = 0; c < gl->width; c++) {
                     if (row[c] >= 110) {
-                        oled_pixel(d, gx + c, gy + r, true);
+                        oled_pixel(d, gx + c, gy + r, on);
                     }
                 }
             }
@@ -711,13 +780,17 @@ static void oled_draw_text(OLEDDisplay *d, FontId fid, int x, int y, const char 
                 const uint8_t *row = gl->bitmap + (size_t)r * (size_t)gl->pitch;
                 for (int c = 0; c < gl->width; c++) {
                     if (row[c >> 3] & (0x80 >> (c & 7))) {
-                        oled_pixel(d, gx + c, gy + r, true);
+                        oled_pixel(d, gx + c, gy + r, on);
                     }
                 }
             }
         }
         pen_x += (int)(gl->advance_x >> 6);
     }
+}
+
+static void oled_draw_text(OLEDDisplay *d, FontId fid, int x, int y, const char *text) {
+    oled_draw_text_color(d, fid, x, y, text, true);
 }
 
 static void oled_truncate(OLEDDisplay *d, FontId fid, const char *src, char *dst, size_t dst_sz, int max_w) {
@@ -742,8 +815,7 @@ static void oled_truncate(OLEDDisplay *d, FontId fid, const char *src, char *dst
 
 static void oled_flush(OLEDDisplay *d, bool force) {
     if (d->i2c_fd < 0) return;
-    if (d->width <= 0 || d->width > OLED_MAX_WIDTH || d->pages <= 0 ||
-        d->pages > OLED_MAX_PAGES) return;
+    if (d->width <= 0 || d->width > OLED_MAX_WIDTH || d->pages <= 0) return;
 
     const size_t fb_len = (size_t)d->width * (size_t)d->pages;
     if (!force && d->has_last_fb && memcmp(d->fb, d->last_fb, fb_len) == 0) {
@@ -759,7 +831,7 @@ static void oled_flush(OLEDDisplay *d, bool force) {
     pkt[0] = 0x40;
     for (int page = 0; page < d->pages; page++) {
         memcpy(pkt + 1, d->fb + (size_t)page * (size_t)d->width, (size_t)d->width);
-        if (write(d->i2c_fd, pkt, (size_t)d->width + 1) != (ssize_t)d->width + 1) {
+        if (write(d->i2c_fd, pkt, (size_t)d->width + 1) != (ssize_t)(size_t)d->width + 1) {
             return;
         }
     }
@@ -918,41 +990,141 @@ static void oled_show_override(OLEDDisplay *d, const char *tipo, const char *tex
     if (d->i2c_fd < 0) return;
 
     oled_clear_fb(d);
-    oled_draw_icon(d, tipo, d->width / 2, 18, 16);
+    oled_draw_round_rect(d, 4, 3, d->width - 8, d->height - 6, 3);
+    oled_draw_icon(d, tipo, d->width / 2, 21, 16);
 
     FontId fid = FONT_BOLD_MEDIA;
-    if (oled_text_width(d, fid, texto) > d->width - 8) fid = FONT_BOLD;
-    if (oled_text_width(d, fid, texto) > d->width - 8) fid = FONT_NORMAL;
+    if (oled_text_width(d, fid, texto) > d->width - 18) fid = FONT_BOLD;
+    if (oled_text_width(d, fid, texto) > d->width - 18) fid = FONT_NORMAL;
 
     char fit[MAX_STR_LEN];
-    oled_truncate(d, fid, texto, fit, sizeof(fit), d->width - 6);
+    oled_truncate(d, fid, texto, fit, sizeof(fit), d->width - 16);
     int w = oled_text_width(d, fid, fit);
     int x = (d->width - w) / 2;
-    if (x < 0) x = 0;
-    oled_draw_text(d, fid, x, 36, fit);
+    if (x < 8) x = 8;
+    oled_draw_text(d, fid, x, 37, fit);
     oled_flush(d, false);
 }
 
-static void oled_header(OLEDDisplay *d, const char *titulo) {
-    oled_draw_text(d, FONT_BOLD, 0, 0, titulo);
-    oled_hline(d, 0, d->width - 1, 14);
+static void oled_header_modern(OLEDDisplay *d, const char *titulo, int page_idx, int total_pages, bool playing) {
+    char fit[64];
+    int max_tag_w = (total_pages > 0) ? 74 : (d->width - 14);
+    oled_truncate(d, FONT_NORMAL, titulo, fit, sizeof(fit), max_tag_w);
+    int tw = oled_text_width(d, FONT_NORMAL, fit);
+    int pill_w = tw + 8;
+    if (pill_w < 24) pill_w = 24;
+    oled_fill_round_rect(d, 2, 1, pill_w, 12, 2, true);
+    oled_draw_text_color(d, FONT_NORMAL, 6, 1, fit, false);
+
+    if (playing) {
+        oled_draw_icon(d, "play", 86, 6, 6);
+    }
+
+    if (total_pages > 0) {
+        int start_x = d->width - total_pages * 5 - 2;
+        for (int i = 0; i < total_pages; i++) {
+            int cx = start_x + i * 5;
+            if (i == page_idx) {
+                oled_fill_round_rect(d, cx, 5, 4, 4, 1, true);
+            } else {
+                oled_fill_rect(d, cx + 1, 6, 2, 2, true);
+            }
+        }
+    }
+    oled_dotted_hline(d, 2, d->width - 3, 14);
 }
 
 static void oled_progress_bar(OLEDDisplay *d, int x, int y, int w, int h, double pct) {
     if (pct < 0.0) pct = 0.0;
     if (pct > 100.0) pct = 100.0;
-    oled_draw_rect(d, x, y, w + 1, h + 1);
-    int fill = (int)((double)(w - 2) * pct / 100.0);
+    oled_draw_round_rect(d, x, y, w, h, 2);
+    int inner_max = w - 4;
+    if (inner_max < 1) return;
+    int fill = (int)lround((double)inner_max * pct / 100.0);
     if (fill > 0) {
-        oled_fill_rect(d, x + 1, y + 1, fill, h - 1, true);
+        oled_fill_rect(d, x + 2, y + 2, fill, h - 4, true);
     }
+}
+
+static void oled_show_menu(OLEDDisplay *d, const AppConfig *cfg, int selected_idx) {
+    d->override_until = 1e18;
+    if (d->i2c_fd < 0) return;
+
+    oled_clear_fb(d);
+    oled_header_modern(d, "MENÚ", -1, 0, false);
+
+    char count_txt[16];
+    snprintf(count_txt, sizeof(count_txt), "%d/%d", selected_idx + 1, cfg->menu_count);
+    int cw = oled_micro_width(count_txt);
+    oled_draw_micro_text(d, d->width - cw - 3, 4, count_txt, true);
+
+    int visible = (cfg->menu_count < 3) ? cfg->menu_count : 3;
+    int start = 0;
+    if (cfg->menu_count > 3) {
+        start = selected_idx - 1;
+        if (start < 0) start = 0;
+        if (start > cfg->menu_count - 3) start = cfg->menu_count - 3;
+    }
+
+    for (int row = 0; row < visible; row++) {
+        int idx = start + row;
+        int y = 16 + row * 12;
+        bool active = (idx == selected_idx);
+        char label[72], fit[72];
+        snprintf(label, sizeof(label), "%s%s", active ? "> " : "  ", cfg->menu_options[idx]);
+        oled_truncate(d, FONT_NORMAL, label, fit, sizeof(fit), d->width - 10);
+
+        if (active) {
+            oled_fill_round_rect(d, 2, y, d->width - 4, 12, 2, true);
+            oled_draw_text_color(d, FONT_NORMAL, 6, y, fit, false);
+        } else {
+            oled_draw_text_color(d, FONT_NORMAL, 6, y, fit, true);
+        }
+    }
+
+    oled_dotted_hline(d, 2, d->width - 3, 53);
+    const char *hint = "B:-  N:OK  R:+";
+    int hw = oled_micro_width(hint);
+    oled_draw_micro_text(d, (d->width - hw) / 2, 56, hint, true);
+    oled_flush(d, false);
+}
+
+static void oled_show_volume(OLEDDisplay *d, int vol) {
+    d->override_until = 1e18;
+    if (d->i2c_fd < 0) return;
+
+    oled_clear_fb(d);
+    oled_header_modern(d, "VOLUMEN", -1, 0, false);
+    oled_draw_icon(d, "volumen", d->width - 12, 6, 8);
+
+    char txt[24];
+    if (vol < 0) snprintf(txt, sizeof(txt), "N/D");
+    else snprintf(txt, sizeof(txt), "%d%%", vol);
+
+    int w = oled_text_width(d, FONT_GRANDE, txt);
+    oled_draw_text(d, FONT_GRANDE, (d->width - w) / 2, 16, txt);
+
+    oled_progress_bar(d, 6, 42, d->width - 12, 8, (vol < 0) ? 0.0 : (double)vol);
+    oled_dotted_hline(d, 2, d->width - 3, 53);
+    const char *hint = "B:-5  N:SALIR  R:+5";
+    int hw = oled_micro_width(hint);
+    oled_draw_micro_text(d, (d->width - hw) / 2, 56, hint, true);
+    oled_flush(d, false);
 }
 
 static void oled_draw_bars(OLEDDisplay *d, const int *bars, int num_bars, int ascii_max) {
     if (d->i2c_fd < 0) return;
     oled_clear_fb(d);
     if (num_bars < 1) num_bars = 1;
+    if (num_bars > MAX_BARS) num_bars = MAX_BARS;
     if (ascii_max < 1) ascii_max = 62;
+
+    double now = now_sec();
+    double dt = (d->peak_last_ts > 0.0) ? (now - d->peak_last_ts) : 0.04;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.2) dt = 0.2;
+    d->peak_last_ts = now;
+
     int gap = 2;
     int bar_w = (d->width - 10 - (num_bars - 1) * gap) / num_bars;
     if (bar_w < 2) bar_w = 2;
@@ -960,13 +1132,31 @@ static void oled_draw_bars(OLEDDisplay *d, const int *bars, int num_bars, int as
     int x_start = (d->width - total_w) / 2;
     if (x_start < 0) x_start = 0;
 
+    int max_h = d->height - 3;
     for (int i = 0; i < num_bars; i++) {
         int x = x_start + i * (bar_w + gap);
-        int h = (int)lround((double)bars[i] * (double)d->height / (double)ascii_max);
+        int h = (int)lround((double)bars[i] * (double)max_h / (double)ascii_max);
         if (h < 0) h = 0;
-        if (h > d->height) h = d->height;
-        if (h > 0) {
-            oled_fill_rect(d, x, d->height - h, bar_w, h, true);
+        if (h > max_h) h = max_h;
+
+        /* Barras segmentadas estilo LED (3px encendido + 1px espacio) */
+        for (int sy = 0; sy < h; sy += 4) {
+            int seg_h = (h - sy >= 3) ? 3 : (h - sy);
+            oled_fill_rect(d, x, d->height - 1 - sy - seg_h, bar_w, seg_h, true);
+        }
+
+        /* Indicador de pico con caída suave */
+        if ((double)h >= d->peak_bars[i]) {
+            d->peak_bars[i] = (double)h;
+        } else {
+            d->peak_bars[i] -= 26.0 * dt;
+            if (d->peak_bars[i] < (double)h) d->peak_bars[i] = (double)h;
+        }
+        int ph = (int)lround(d->peak_bars[i]);
+        if (ph >= 2) {
+            int cap_y = d->height - 1 - ph - 1;
+            if (cap_y < 0) cap_y = 0;
+            oled_fill_rect(d, x, cap_y, bar_w, 2, true);
         }
     }
     oled_flush(d, false);
@@ -988,6 +1178,7 @@ typedef struct {
     char cached_title[MAX_STR_LEN];
     char cached_artist[MAX_STR_LEN];
     char cached_icon[16];
+    int cached_volume;
     bool cached_playing;
 } MPDController;
 
@@ -1000,6 +1191,7 @@ static void mpd_init(MPDController *m, const AppConfig *cfg) {
     snprintf(m->library_path, sizeof(m->library_path), "%s", cfg->mpd_library_path);
     m->cache_ttl = cfg->ui_ttl_mpd;
     snprintf(m->cached_icon, sizeof(m->cached_icon), "stop");
+    m->cached_volume = -1;
     pthread_mutex_init(&m->lock, NULL);
 }
 
@@ -1168,11 +1360,14 @@ static bool mpd_get_state(MPDController *m, bool force, char *title, size_t tsz,
         }
     }
 
+    int out_vol = (ok && resp.has_volume) ? resp.volume : -1;
+
     pthread_mutex_lock(&m->lock);
     m->cache_ts = now;
     snprintf(m->cached_title, sizeof(m->cached_title), "%s", out_title);
     snprintf(m->cached_artist, sizeof(m->cached_artist), "%s", out_artist);
     snprintf(m->cached_icon, sizeof(m->cached_icon), "%s", out_icon);
+    if (ok && resp.has_volume) m->cached_volume = out_vol;
     m->cached_playing = playing;
     pthread_mutex_unlock(&m->lock);
 
@@ -1180,6 +1375,13 @@ static bool mpd_get_state(MPDController *m, bool force, char *title, size_t tsz,
     if (artist) snprintf(artist, asz, "%s", out_artist);
     if (icon) snprintf(icon, isz, "%s", out_icon);
     return playing;
+}
+
+static int mpd_get_cached_volume(MPDController *m) {
+    pthread_mutex_lock(&m->lock);
+    int v = m->cached_volume;
+    pthread_mutex_unlock(&m->lock);
+    return v;
 }
 
 static bool mpd_is_playing(MPDController *m, bool force) {
@@ -1217,33 +1419,31 @@ static void mpd_simple_cmd(MPDController *m, const char *cmd) {
     mpd_invalidate(m);
 }
 
-/* Reanuda la reproduccion SOLO si MPD esta en pausa. A diferencia de un "play"
-   a secas, no arranca la reproduccion si el usuario la habia detenido: evita
-   que una locucion deje sonando musica que estaba parada a proposito. */
-static void mpd_resume_if_paused(MPDController *m) {
-    const char *st_cmd[1] = {"status"};
-    MPDResponse resp;
-    if (mpd_send_cmds(m, st_cmd, 1, &resp) && strcmp(resp.state, "pause") == 0) {
-        const char *c[1] = {"pause 0"};
-        mpd_send_cmds(m, c, 1, NULL);
-        mpd_invalidate(m);
-    }
-}
-
-static int mpd_volume_delta(MPDController *m, int delta) {
+static int mpd_get_current_volume(MPDController *m) {
     const char *st_cmd[1] = {"status"};
     MPDResponse resp;
     if (!mpd_send_cmds(m, st_cmd, 1, &resp) || !resp.has_volume || resp.volume < 0) {
         return -1;
     }
-    int nv = resp.volume + delta;
+    pthread_mutex_lock(&m->lock);
+    m->cached_volume = resp.volume;
+    pthread_mutex_unlock(&m->lock);
+    return resp.volume;
+}
+
+static int mpd_volume_delta(MPDController *m, int delta) {
+    int cur = mpd_get_current_volume(m);
+    if (cur < 0) return -1;
+    int nv = cur + delta;
     if (nv < 0) nv = 0;
     if (nv > 100) nv = 100;
     char cmd[32];
     snprintf(cmd, sizeof(cmd), "setvol %d", nv);
     const char *c[1] = {cmd};
     mpd_send_cmds(m, c, 1, NULL);
-    mpd_invalidate(m);
+    pthread_mutex_lock(&m->lock);
+    m->cached_volume = nv;
+    pthread_mutex_unlock(&m->lock);
     return nv;
 }
 
@@ -1279,11 +1479,11 @@ static void mpd_add_random_library(MPDController *m) {
 /* ------------------------------------------------------------------------- */
 typedef struct {
     char config_path[MAX_PATH_LEN];
-    char fifo_path[MAX_PATH_LEN];
     int num_bars;
     int latest_bars[MAX_BARS];
     pid_t pid;
     int pipe_fd;
+    char fifo_path[MAX_PATH_LEN];
     atomic_bool running;
     bool available;
     double last_start_ts;
@@ -1312,8 +1512,6 @@ static void cava_init(CAVAManager *c, const AppConfig *cfg) {
     } else if (!has_cfg) {
         log_msg("WARN: config CAVA no encontrada en '%s'; visualizador deshabilitado", c->config_path);
     } else if (access(c->fifo_path, F_OK) != 0) {
-        /* Sin FIFO CAVA arranca pero no lee nada: las barras se quedan a cero.
-           MPD lo crea al abrir la salida fifo, así que solo se avisa. */
         log_msg("WARN: FIFO '%s' no existe; el visualizador se verá a cero hasta que MPD lo cree",
                 c->fifo_path);
     }
@@ -1515,9 +1713,16 @@ static void sound_play_clip(SoundPlayer *sp, const char *name) {
     waitpid(pid, &st, 0);
 }
 
-/* Pausa MPD para que la locución se entienda y la reanuda cuando la cola queda
-   vacía. Solo se reanuda si la pausa la puso este hilo: si MPD ya estaba en
-   pausa (decisión del usuario) no se toca. */
+static void mpd_resume_if_paused(MPDController *m) {
+    const char *st_cmd[1] = {"status"};
+    MPDResponse resp;
+    if (mpd_send_cmds(m, st_cmd, 1, &resp) && strcmp(resp.state, "pause") == 0) {
+        const char *c[1] = {"pause 0"};
+        mpd_send_cmds(m, c, 1, NULL);
+        mpd_invalidate(m);
+    }
+}
+
 static void *sound_worker(void *arg) {
     SoundPlayer *sp = (SoundPlayer *)arg;
     bool paused_by_me = false;
@@ -1548,26 +1753,21 @@ static void *sound_worker(void *arg) {
             sound_play_clip(sp, item.clips[i]);
         }
 
-        /* La reanudación se decide con la cola bajo el mutex, así una locución
-           encolada durante la reproducción no se queda sin su pausa. */
         pthread_mutex_lock(&sp->lock);
         bool empty_now = (sp->q_len == 0);
         pthread_mutex_unlock(&sp->lock);
-
         if (paused_by_me && empty_now && !atomic_load(&sp->stop)) {
             mpd_resume_if_paused(sp->mpd);
             paused_by_me = false;
         }
     }
 
-    /* Al parar el servicio no se deja MPD en pausa por nuestra culpa. */
     if (paused_by_me) mpd_resume_if_paused(sp->mpd);
     return NULL;
 }
 
 static void sound_init(SoundPlayer *sp, const AppConfig *cfg, MPDController *mpd) {
     memset(sp, 0, sizeof(*sp));
-    atomic_init(&sp->stop, false);
     snprintf(sp->sounds_dir, sizeof(sp->sounds_dir), "%s", cfg->audio_sounds_dir);
     snprintf(sp->mpg123_bin, sizeof(sp->mpg123_bin), "%s", cfg->audio_mpg123);
     sp->mpd = mpd;
@@ -1580,6 +1780,7 @@ static void sound_init(SoundPlayer *sp, const AppConfig *cfg, MPDController *mpd
     }
     pthread_mutex_init(&sp->lock, NULL);
     pthread_cond_init(&sp->cond, NULL);
+    atomic_init(&sp->stop, false);
     pthread_create(&sp->thread, NULL, sound_worker, sp);
 }
 
@@ -1621,46 +1822,46 @@ static void sound_shutdown(SoundPlayer *sp) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Botones GPIO vía <linux/gpio.h> (/dev/gpiochip0)                          */
+/* Botones GPIO vía <linux/gpio.h> (3 botones: 1 arriba + 2 abajo)           */
 /* ------------------------------------------------------------------------- */
 typedef enum {
     GPIO_EVT_NONE = 0,
     GPIO_EVT_BLACK_SHORT,
+    GPIO_EVT_BLACK_LONG,
     GPIO_EVT_WHITE_SHORT,
     GPIO_EVT_WHITE_LONG,
-    GPIO_EVT_BOTH
+    GPIO_EVT_RED_SHORT,
+    GPIO_EVT_RED_LONG
 } GPIOEvent;
 
 typedef struct {
+    int pin;
+    bool has_press;
+    double press_ts;
+    double last_edge;
+    bool prev_pressed;
+    bool long_fired;
+} ButtonState;
+
+typedef struct {
     int line_fd;
-    int pin_black;
-    int pin_white;
+    int num_lines;
     double debounce;
     double long_press;
     double min_press;
-    double both_window;
-
-    bool has_press_black;
-    bool has_press_white;
-    double press_black;
-    double press_white;
-    double last_black;
-    double last_white;
-    bool prev_black;
-    bool prev_white;
-    bool ignore_rel_black;
-    bool ignore_rel_white;
+    ButtonState btns[3]; /* 0: negro (arriba), 1: blanco (abajo), 2: rojo (abajo) */
 } GPIOController;
 
 static void gpio_init(GPIOController *g, const AppConfig *cfg) {
     memset(g, 0, sizeof(*g));
     g->line_fd = -1;
-    g->pin_black = cfg->gpio_black;
-    g->pin_white = cfg->gpio_white;
+    g->btns[0].pin = cfg->gpio_black;
+    g->btns[1].pin = cfg->gpio_white;
+    g->btns[2].pin = cfg->gpio_red;
+    g->num_lines = (cfg->gpio_red >= 0) ? 3 : 2;
     g->debounce = cfg->gpio_debounce;
     g->long_press = cfg->gpio_long_press;
     g->min_press = cfg->gpio_min_press;
-    g->both_window = cfg->gpio_both_window;
 
     const char *chips[] = {"/dev/gpiochip0", "/dev/gpiochip4"};
     bool perm_denied = false;
@@ -1673,9 +1874,10 @@ static void gpio_init(GPIOController *g, const AppConfig *cfg) {
 
         struct gpiohandle_request req;
         memset(&req, 0, sizeof(req));
-        req.lineoffsets[0] = (uint32_t)g->pin_black;
-        req.lineoffsets[1] = (uint32_t)g->pin_white;
-        req.lines = 2;
+        for (int b = 0; b < g->num_lines; b++) {
+            req.lineoffsets[b] = (uint32_t)g->btns[b].pin;
+        }
+        req.lines = (uint32_t)g->num_lines;
         snprintf(req.consumer_label, sizeof(req.consumer_label), "multimedia");
         req.flags = GPIOHANDLE_REQUEST_INPUT | GPIOHANDLE_REQUEST_BIAS_PULL_UP;
 
@@ -1688,8 +1890,13 @@ static void gpio_init(GPIOController *g, const AppConfig *cfg) {
         }
         close(chip_fd);
         g->line_fd = req.fd;
-        log_msg("GPIO %d (negro) y %d (blanco) configurados en %s",
-                g->pin_black, g->pin_white, chips[i]);
+        if (g->num_lines == 3) {
+            log_msg("GPIO 3 botones en %s: negro=%d (arriba), blanco=%d (abajo izq), rojo=%d (abajo der)",
+                    chips[i], g->btns[0].pin, g->btns[1].pin, g->btns[2].pin);
+        } else {
+            log_msg("GPIO 2 botones en %s: negro=%d, blanco=%d",
+                    chips[i], g->btns[0].pin, g->btns[1].pin);
+        }
         return;
     }
     log_msg("WARN: GPIO no disponible (/dev/gpiochip0)%s",
@@ -1711,66 +1918,42 @@ static void gpio_poll(GPIOController *g, double now, GPIOEventCb cb, void *ctx) 
     memset(&data, 0, sizeof(data));
     if (ioctl(g->line_fd, GPIOHANDLE_GET_LINE_VALUES_IOCTL, &data) < 0) return;
 
-    bool black_pressed = (data.values[0] == 0);
-    bool white_pressed = (data.values[1] == 0);
+    static const GPIOEvent short_evts[3] = {
+        GPIO_EVT_BLACK_SHORT, GPIO_EVT_WHITE_SHORT, GPIO_EVT_RED_SHORT
+    };
+    static const GPIOEvent long_evts[3] = {
+        GPIO_EVT_BLACK_LONG, GPIO_EVT_WHITE_LONG, GPIO_EVT_RED_LONG
+    };
 
-    if (black_pressed && !g->prev_black) {
-        if (now - g->last_black >= g->debounce) {
-            g->press_black = now;
-            g->has_press_black = true;
-            g->last_black = now;
-            g->ignore_rel_black = false;
-        }
-    }
-    if (white_pressed && !g->prev_white) {
-        if (now - g->last_white >= g->debounce) {
-            g->press_white = now;
-            g->has_press_white = true;
-            g->last_white = now;
-            g->ignore_rel_white = false;
-        }
-    }
+    for (int i = 0; i < g->num_lines; i++) {
+        ButtonState *b = &g->btns[i];
+        bool pressed = (data.values[i] == 0);
 
-    bool both = false;
-    if (black_pressed && !g->prev_black && white_pressed && !g->ignore_rel_white) {
-        if (g->has_press_white && (now - g->press_white) <= g->both_window) both = true;
-    } else if (white_pressed && !g->prev_white && black_pressed && !g->ignore_rel_black) {
-        if (g->has_press_black && (now - g->press_black) <= g->both_window) both = true;
-    }
-
-    if (both) {
-        g->has_press_black = false;
-        g->has_press_white = false;
-        g->ignore_rel_black = true;
-        g->ignore_rel_white = true;
-        cb(GPIO_EVT_BOTH, ctx);
-    }
-
-    if (!black_pressed && g->prev_black) {
-        if (g->ignore_rel_black) {
-            g->ignore_rel_black = false;
-        } else if (g->has_press_black) {
-            double dur = now - g->press_black;
-            if (dur >= g->min_press && dur < g->long_press) {
-                cb(GPIO_EVT_BLACK_SHORT, ctx);
+        if (pressed && !b->prev_pressed) {
+            if ((now - b->last_edge) >= g->debounce) {
+                b->press_ts = now;
+                b->last_edge = now;
+                b->has_press = true;
+                b->long_fired = false;
             }
+        } else if (pressed && b->has_press && !b->long_fired) {
+            if ((now - b->press_ts) >= g->long_press) {
+                b->long_fired = true;
+                cb(long_evts[i], ctx);
+            }
+        } else if (!pressed && b->prev_pressed) {
+            if (b->has_press && !b->long_fired) {
+                double dur = now - b->press_ts;
+                if (dur >= g->min_press) {
+                    cb(short_evts[i], ctx);
+                }
+            }
+            b->has_press = false;
+            b->long_fired = false;
+            b->last_edge = now;
         }
-        g->has_press_black = false;
+        b->prev_pressed = pressed;
     }
-
-    if (!white_pressed && g->prev_white) {
-        if (g->ignore_rel_white) {
-            g->ignore_rel_white = false;
-        } else if (g->has_press_white) {
-            double dur = now - g->press_white;
-            if (dur >= g->long_press) cb(GPIO_EVT_WHITE_LONG, ctx);
-            else if (dur >= g->min_press) cb(GPIO_EVT_WHITE_SHORT, ctx);
-        }
-        g->has_press_white = false;
-    }
-
-    g->prev_black = black_pressed;
-    g->prev_white = white_pressed;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1888,7 +2071,7 @@ static void net_get_ip(char *out, size_t sz) {
                        ip, sizeof(ip))) {
             continue;
         }
-        if (strncmp(ip, "169.254.", 8) == 0) continue;  /* link-local: sin DHCP */
+        if (strncmp(ip, "169.254.", 8) == 0) continue;
         if (strcmp(ifa->ifa_name, prefer) == 0) {
             snprintf(out, sz, "%s", ip);
             freeifaddrs(ifap);
@@ -1901,64 +2084,99 @@ static void net_get_ip(char *out, size_t sz) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Páginas OLED                                                              */
+/* Páginas OLED (diseño moderno 128x64)                                      */
 /* ------------------------------------------------------------------------- */
-static void oled_page_clock(OLEDDisplay *d) {
+static void oled_page_clock(OLEDDisplay *d, MPDController *mpd) {
     time_t t = time(NULL);
     struct tm tm_now;
     localtime_r(&t, &tm_now);
 
-    char fecha[32], hora[16];
+    char fecha[32], hm[16], sec[8];
     strftime(fecha, sizeof(fecha), "%d/%m/%Y", &tm_now);
-    strftime(hora, sizeof(hora), "%H:%M:%S", &tm_now);
+    strftime(hm, sizeof(hm), "%H:%M", &tm_now);
+    strftime(sec, sizeof(sec), ":%S", &tm_now);
 
-    oled_header(d, fecha);
-    FontId fid = FONT_GRANDE;
-    if (oled_text_width(d, fid, hora) > d->width - 4) fid = FONT_IP;
-    int x = (d->width - oled_text_width(d, fid, hora)) / 2;
-    if (x < 0) x = 0;
-    oled_draw_text(d, fid, x, 24, hora);
+    char icon[16];
+    bool playing = mpd_get_state(mpd, false, NULL, 0, NULL, 0, icon, sizeof(icon));
+    oled_header_modern(d, fecha, 0, 6, playing);
+
+    int w_hm = oled_text_width(d, FONT_GRANDE, hm);
+    int w_sec = oled_text_width(d, FONT_MEDIA, sec);
+    int total_w = w_hm + w_sec + 2;
+    int x = (d->width - total_w) / 2;
+    if (x < 2) x = 2;
+    oled_draw_text(d, FONT_GRANDE, x, 19, hm);
+    oled_draw_text(d, FONT_MEDIA, x + w_hm + 2, 26, sec);
+
+    oled_dotted_hline(d, 2, d->width - 3, 50);
+    static const char *dias[7] = {"DOM", "LUN", "MAR", "MIE", "JUE", "VIE", "SAB"};
+    int wday = (tm_now.tm_wday >= 0 && tm_now.tm_wday < 7) ? tm_now.tm_wday : 0;
+    oled_draw_micro_text(d, 3, 54, dias[wday], true);
+
+    const char *st = playing ? "MPD: PLAY" : (strcmp(icon, "pausa") == 0 ? "MPD: PAUSA" : "MPD: STOP");
+    int sw = oled_micro_width(st);
+    oled_draw_micro_text(d, d->width - sw - 3, 54, st, true);
 }
 
-static void oled_page_net(OLEDDisplay *d) {
+static void oled_page_net(OLEDDisplay *d, MPDController *mpd) {
     char tipo[64], ip[64];
     net_get_type(tipo, sizeof(tipo));
     net_get_ip(ip, sizeof(ip));
-    oled_header(d, tipo);
 
+    bool playing = mpd_is_playing(mpd, false);
+    oled_header_modern(d, "RED", 1, 6, playing);
+
+    oled_draw_round_rect(d, 2, 18, d->width - 4, 28, 3);
     FontId fid = FONT_IP;
-    if (oled_text_width(d, fid, ip) > d->width - 6) fid = FONT_BOLD;
+    if (oled_text_width(d, fid, ip) > d->width - 14) fid = FONT_BOLD;
     int x = (d->width - oled_text_width(d, fid, ip)) / 2;
-    if (x < 0) x = 0;
-    oled_draw_text(d, fid, x, 28, ip);
+    if (x < 6) x = 6;
+    oled_draw_text(d, fid, x, 24, ip);
+
+    oled_dotted_hline(d, 2, d->width - 3, 50);
+    char iface_up[32];
+    snprintf(iface_up, sizeof(iface_up), "%.20s", tipo);
+    for (int i = 0; iface_up[i]; i++) iface_up[i] = (char)toupper((unsigned char)iface_up[i]);
+    oled_draw_micro_text(d, 3, 54, iface_up, true);
+
+    const char *link_txt = (strcmp(ip, "Sin red") == 0) ? "DESCONECTADO" : "EN LINEA";
+    int lw = oled_micro_width(link_txt);
+    oled_draw_micro_text(d, d->width - lw - 3, 54, link_txt, true);
 }
 
-static void oled_page_system(OLEDDisplay *d, SysMetrics *sm) {
-    oled_header(d, "SISTEMA");
+static void oled_page_system(OLEDDisplay *d, SysMetrics *sm, MPDController *mpd) {
+    bool playing = mpd_is_playing(mpd, false);
+    oled_header_modern(d, "SISTEMA", 2, 6, playing);
+
     double cpu = sys_cpu_percent(sm);
     double ram = sys_ram_percent();
     double sd = sys_disk_percent("/");
     double temp = sys_cpu_temp();
 
     char buf[32];
-    snprintf(buf, sizeof(buf), "CPU %4.0f%%", cpu);
-    oled_draw_text(d, FONT_NORMAL, 0, 17, buf);
-    oled_progress_bar(d, 62, 20, 64, 8, cpu);
+    snprintf(buf, sizeof(buf), "CPU %3.0f%%", cpu);
+    oled_draw_micro_text(d, 3, 19, buf, true);
+    oled_progress_bar(d, 56, 18, 70, 8, cpu);
 
-    snprintf(buf, sizeof(buf), "RAM %4.0f%%", ram);
-    oled_draw_text(d, FONT_NORMAL, 0, 29, buf);
-    oled_progress_bar(d, 62, 32, 64, 8, ram);
+    snprintf(buf, sizeof(buf), "RAM %3.0f%%", ram);
+    oled_draw_micro_text(d, 3, 30, buf, true);
+    oled_progress_bar(d, 56, 29, 70, 8, ram);
 
-    snprintf(buf, sizeof(buf), "SD  %4.0f%%", sd);
-    oled_draw_text(d, FONT_NORMAL, 0, 41, buf);
-    oled_progress_bar(d, 62, 44, 64, 8, sd);
+    snprintf(buf, sizeof(buf), "SD  %3.0f%%", sd);
+    oled_draw_micro_text(d, 3, 41, buf, true);
+    oled_progress_bar(d, 56, 40, 70, 8, sd);
 
-    snprintf(buf, sizeof(buf), "Temp %.1f C", temp);
-    oled_draw_text(d, FONT_NORMAL, 0, 52, buf);
+    oled_dotted_hline(d, 2, d->width - 3, 51);
+    snprintf(buf, sizeof(buf), "TEMP %.1fC", temp);
+    oled_draw_micro_text(d, 3, 55, buf, true);
+    const char *arch = "ARM64 1GB";
+    oled_draw_micro_text(d, d->width - oled_micro_width(arch) - 3, 55, arch, true);
 }
 
-static void oled_page_uptime(OLEDDisplay *d) {
-    oled_header(d, "UPTIME");
+static void oled_page_uptime(OLEDDisplay *d, SysMetrics *sm, MPDController *mpd) {
+    bool playing = mpd_is_playing(mpd, false);
+    oled_header_modern(d, "UPTIME", 3, 6, playing);
+
     char texto[48] = "N/D";
     FILE *f = fopen("/proc/uptime", "r");
     if (f) {
@@ -1973,40 +2191,68 @@ static void oled_page_uptime(OLEDDisplay *d) {
         }
         fclose(f);
     }
+
+    oled_draw_round_rect(d, 2, 18, d->width - 4, 28, 3);
     FontId fid = FONT_GRANDE;
-    if (oled_text_width(d, fid, texto) > d->width - 6) fid = FONT_IP;
-    if (oled_text_width(d, fid, texto) > d->width - 6) fid = FONT_BOLD;
+    if (oled_text_width(d, fid, texto) > d->width - 14) fid = FONT_IP;
+    if (oled_text_width(d, fid, texto) > d->width - 14) fid = FONT_BOLD;
     int x = (d->width - oled_text_width(d, fid, texto)) / 2;
-    if (x < 0) x = 0;
-    oled_draw_text(d, fid, x, 26, texto);
+    if (x < 6) x = 6;
+    oled_draw_text(d, fid, x, 20, texto);
+
+    oled_dotted_hline(d, 2, d->width - 3, 50);
+    char left[24], right[24];
+    snprintf(left, sizeof(left), "CPU %.0f%%", sys_cpu_percent(sm));
+    snprintf(right, sizeof(right), "TEMP %.1fC", sys_cpu_temp());
+    oled_draw_micro_text(d, 3, 54, left, true);
+    oled_draw_micro_text(d, d->width - oled_micro_width(right) - 3, 54, right, true);
 }
 
-static void oled_page_disks(OLEDDisplay *d, const char *ssd_path) {
-    oled_header(d, "DISCOS");
-    double uso_sd = sys_disk_percent("/");
-    char buf[48];
-    snprintf(buf, sizeof(buf), "SD : %4.0f%%", uso_sd);
-    oled_draw_text(d, FONT_NORMAL, 0, 18, buf);
-    oled_progress_bar(d, 62, 21, 64, 8, uso_sd);
+static void oled_page_disks(OLEDDisplay *d, const char *ssd_path, MPDController *mpd) {
+    bool playing = mpd_is_playing(mpd, false);
+    oled_header_modern(d, "DISCOS", 4, 6, playing);
 
+    double uso_sd = sys_disk_percent("/");
+    char pct[16];
+    oled_draw_micro_text(d, 3, 18, "SD /", true);
+    snprintf(pct, sizeof(pct), "%.0f%%", uso_sd);
+    oled_draw_micro_text(d, d->width - oled_micro_width(pct) - 3, 18, pct, true);
+    oled_progress_bar(d, 2, 27, d->width - 4, 8, uso_sd);
+
+    oled_draw_micro_text(d, 3, 40, "SSD", true);
     if (sys_is_mountpoint(ssd_path)) {
         double uso_ssd = sys_disk_percent(ssd_path);
-        snprintf(buf, sizeof(buf), "SSD: %4.0f%%", uso_ssd);
-        oled_draw_text(d, FONT_NORMAL, 0, 34, buf);
-        oled_progress_bar(d, 62, 37, 64, 8, uso_ssd);
+        snprintf(pct, sizeof(pct), "%.0f%%", uso_ssd);
+        oled_draw_micro_text(d, d->width - oled_micro_width(pct) - 3, 40, pct, true);
+        oled_progress_bar(d, 2, 49, d->width - 4, 8, uso_ssd);
     } else {
-        oled_draw_text(d, FONT_NORMAL, 0, 34, "SSD: no montado");
+        const char *st = "NO MONTADO";
+        oled_draw_micro_text(d, d->width - oled_micro_width(st) - 3, 40, st, true);
+        oled_draw_round_rect(d, 2, 49, d->width - 4, 8, 2);
+        const char *msg = "SIN UNIDAD";
+        oled_draw_micro_text(d, (d->width - oled_micro_width(msg)) / 2, 50, msg, true);
     }
 }
 
 static void oled_page_mpd(OLEDDisplay *d, MPDController *mpd, double sleep_scroll) {
-    oled_header(d, "MPD");
     char titulo[MAX_STR_LEN], artista[MAX_STR_LEN], icon[16];
-    mpd_get_state(mpd, false, titulo, sizeof(titulo), artista, sizeof(artista), icon, sizeof(icon));
-    oled_draw_icon(d, icon, d->width - 8, 6, 8);
+    bool playing = mpd_get_state(mpd, false, titulo, sizeof(titulo), artista, sizeof(artista), icon, sizeof(icon));
+    oled_header_modern(d, "MPD", 5, 6, playing);
+
+    int vol = mpd_get_cached_volume(mpd);
 
     if (!titulo[0] && !artista[0]) {
-        oled_draw_text(d, FONT_NORMAL, 0, 28, "MPD: sin cancion");
+        oled_draw_round_rect(d, 2, 18, d->width - 4, 28, 3);
+        const char *idle_txt = "Sin reproduccion";
+        int ix = (d->width - oled_text_width(d, FONT_NORMAL, idle_txt)) / 2;
+        oled_draw_text(d, FONT_NORMAL, ix, 26, idle_txt);
+        oled_dotted_hline(d, 2, d->width - 3, 50);
+        oled_draw_micro_text(d, 3, 54, "N:PLAY/MENU", true);
+        if (vol >= 0) {
+            char vtxt[16];
+            snprintf(vtxt, sizeof(vtxt), "VOL %d%%", vol);
+            oled_draw_micro_text(d, d->width - oled_micro_width(vtxt) - 3, 54, vtxt, true);
+        }
         return;
     }
 
@@ -2014,22 +2260,21 @@ static void oled_page_mpd(OLEDDisplay *d, MPDController *mpd, double sleep_scrol
     const char *tit_src = titulo[0] ? titulo : "Sin titulo";
 
     char art_fit[MAX_STR_LEN];
-    oled_truncate(d, FONT_NORMAL, art_src, art_fit, sizeof(art_fit), d->width - 2);
-    oled_draw_text(d, FONT_NORMAL, 0, 19, art_fit);
-    oled_hline(d, 0, d->width - 1, 32);
+    oled_truncate(d, FONT_NORMAL, art_src, art_fit, sizeof(art_fit), d->width - 6);
+    oled_draw_text(d, FONT_NORMAL, 3, 17, art_fit);
 
-    int tw = oled_text_width(d, FONT_MEDIA, tit_src);
+    int tw = oled_text_width(d, FONT_BOLD_MEDIA, tit_src);
     double now = now_sec();
     if (strcmp(tit_src, d->mpd_scroll_text) != 0) {
         snprintf(d->mpd_scroll_text, sizeof(d->mpd_scroll_text), "%s", tit_src);
         d->mpd_scroll_width = tw;
-        d->mpd_scroll_x = 0;
+        d->mpd_scroll_x = 3;
         d->mpd_scroll_last = now;
         d->mpd_scroll_done = false;
         d->mpd_scroll_done_time = 0.0;
     }
 
-    if (tw > d->width - 2) {
+    if (tw > d->width - 6) {
         if (!d->mpd_scroll_done && (now - d->mpd_scroll_last) >= sleep_scroll) {
             d->mpd_scroll_x -= 3;
             d->mpd_scroll_last = now;
@@ -2039,25 +2284,34 @@ static void oled_page_mpd(OLEDDisplay *d, MPDController *mpd, double sleep_scrol
             d->mpd_scroll_done_time = now;
         }
         if (d->mpd_scroll_done && (now - d->mpd_scroll_done_time) >= 1.0) {
-            d->mpd_scroll_x = 0;
+            d->mpd_scroll_x = 3;
             d->mpd_scroll_done = false;
             d->mpd_scroll_done_time = 0.0;
             d->mpd_scroll_last = now;
         }
     }
 
-    oled_draw_text(d, FONT_MEDIA, d->mpd_scroll_x, 37, tit_src);
+    oled_draw_text(d, FONT_BOLD_MEDIA, d->mpd_scroll_x, 30, tit_src);
+
+    oled_dotted_hline(d, 2, d->width - 3, 50);
+    const char *st = playing ? "PLAY" : (strcmp(icon, "pausa") == 0 ? "PAUSA" : "STOP");
+    oled_draw_micro_text(d, 3, 54, st, true);
+    if (vol >= 0) {
+        char vtxt[16];
+        snprintf(vtxt, sizeof(vtxt), "VOL %d%%", vol);
+        oled_draw_micro_text(d, d->width - oled_micro_width(vtxt) - 3, 54, vtxt, true);
+    }
 }
 
 static void oled_draw_info_page(OLEDDisplay *d, int idx, SysMetrics *sm, MPDController *mpd, const AppConfig *cfg) {
     if (d->i2c_fd < 0) return;
     oled_clear_fb(d);
     switch (idx % 6) {
-        case 0: oled_page_clock(d); break;
-        case 1: oled_page_net(d); break;
-        case 2: oled_page_system(d, sm); break;
-        case 3: oled_page_uptime(d); break;
-        case 4: oled_page_disks(d, cfg->ui_ssd_mount_path); break;
+        case 0: oled_page_clock(d, mpd); break;
+        case 1: oled_page_net(d, mpd); break;
+        case 2: oled_page_system(d, sm, mpd); break;
+        case 3: oled_page_uptime(d, sm, mpd); break;
+        case 4: oled_page_disks(d, cfg->ui_ssd_mount_path, mpd); break;
         case 5: oled_page_mpd(d, mpd, cfg->ui_sleep_mpd_scroll); break;
     }
     oled_flush(d, false);
@@ -2112,16 +2366,49 @@ static void reset_mpd_scroll(OLEDDisplay *d) {
 static void app_adjust_volume(MultimediaApp *app, int delta) {
     int vol = mpd_volume_delta(&app->mpd, delta);
     if (vol < 0) {
-        oled_show_override(&app->oled, "volumen", "VOLUMEN N/D", 3.0, true);
+        oled_show_volume(&app->oled, -1);
         return;
     }
     int vol_tts = ((vol + 2) / 5) * 5;
     if (vol_tts > 100) vol_tts = 100;
-    char clip[24], txt[32];
+    char clip[24];
     snprintf(clip, sizeof(clip), "vol_%d", vol_tts);
-    snprintf(txt, sizeof(txt), "VOLUMEN %d%%", vol);
     sound_enqueue(&app->sound, clip, NULL, true, true);
-    oled_show_override(&app->oled, "volumen", txt, 3.0, true);
+    oled_show_volume(&app->oled, vol);
+}
+
+static void app_exit_overlay_mode(MultimediaApp *app) {
+    app->state = APP_NORMAL;
+    app->oled.override_until = 0.0;
+    app->last_render = 0.0;
+    log_msg("Volviendo a modo normal");
+    sound_enqueue(&app->sound, "saliendo", NULL, true, true);
+}
+
+static void app_switch_oled_view(MultimediaApp *app) {
+    double now = now_sec();
+    app->oled.override_until = 0.0;
+    app->last_render = 0.0;
+    if (app->music_playing && app->phase_bars) {
+        app->phase_bars = false;
+        app->phase_start = now;
+        app->page_idx = 0;
+        app->last_page_change = now;
+        reset_mpd_scroll(&app->oled);
+        cava_stop(&app->cava);
+        log_msg("Vista OLED manual: páginas de información");
+    } else if (app->music_playing && app->page_idx == 5) {
+        app->phase_bars = true;
+        app->phase_start = now;
+        cava_start(&app->cava);
+        log_msg("Vista OLED manual: espectro CAVA");
+    } else {
+        app->page_idx = (app->page_idx + 1) % 6;
+        app->phase_start = now;
+        app->last_page_change = now;
+        if (app->page_idx == 5) reset_mpd_scroll(&app->oled);
+        log_msg("Vista OLED manual: página %d", app->page_idx);
+    }
 }
 
 static void app_confirm_option(MultimediaApp *app) {
@@ -2144,74 +2431,111 @@ static void app_confirm_option(MultimediaApp *app) {
         mpd_add_random_library(&app->mpd);
         app->state = APP_NORMAL;
     } else if (strcmp(opt, "Volumen") == 0) {
+        int vol = mpd_get_current_volume(&app->mpd);
         sound_enqueue(&app->sound, "volumen_modo", NULL, true, true);
-        oled_show_override(&app->oled, "volumen", "MODO VOLUMEN", 3.0, true);
+        oled_show_volume(&app->oled, vol);
         app->state = APP_VOLUMEN;
         log_msg("Entrando en modo volumen");
+    } else if (strcmp(opt, "Detener") == 0) {
+        mpd_simple_cmd(&app->mpd, "stop");
+        sound_enqueue(&app->sound, "stop", NULL, false, true);
+        oled_show_override(&app->oled, "stop", "DETENIDO", 2.0, false);
+        app->state = APP_NORMAL;
     }
+}
+
+static void app_menu_step(MultimediaApp *app, int delta) {
+    app->menu_opt = (app->menu_opt + delta + app->cfg.menu_count) % app->cfg.menu_count;
+    char clip[24];
+    snprintf(clip, sizeof(clip), "opcion_%d", app->menu_opt + 1);
+    oled_show_menu(&app->oled, &app->cfg, app->menu_opt);
+    sound_enqueue(&app->sound, clip, NULL, true, true);
 }
 
 static void app_on_gpio(GPIOEvent evt, void *ctx) {
     MultimediaApp *app = (MultimediaApp *)ctx;
     log_msg("GPIO evento: %d (estado=%d)", (int)evt, (int)app->state);
 
-    if (evt == GPIO_EVT_BOTH) {
-        if (app->state == APP_MENU || app->state == APP_VOLUMEN) {
-            app->state = APP_NORMAL;
-            log_msg("Saliendo del menu/volumen");
-            app->oled.override_until = 0.0;
-            app->last_render = 0.0;
-            sound_enqueue(&app->sound, "saliendo", NULL, true, true);
-        } else {
-            app->state = APP_MENU;
-            app->menu_opt = 0;
-            log_msg("Entrando en menu");
-            oled_show_override(&app->oled, "menu", app->cfg.menu_options[0], 3.0, true);
-            sound_enqueue(&app->sound, "menu", "opcion_1", true, true);
-        }
-    } else if (evt == GPIO_EVT_BLACK_SHORT) {
-        if (app->state == APP_VOLUMEN) {
-            app_adjust_volume(app, +5);
-        } else if (app->state == APP_MENU) {
-            app_confirm_option(app);
-        } else {
-            bool playing = mpd_toggle(&app->mpd);
-            if (playing) {
-                sound_enqueue(&app->sound, "play", NULL, false, true);
-                oled_show_override(&app->oled, "play", "PLAY", 3.0, false);
+    switch (evt) {
+        case GPIO_EVT_BLACK_SHORT:
+            if (app->state == APP_VOLUMEN) {
+                app_exit_overlay_mode(app);
+            } else if (app->state == APP_MENU) {
+                app_confirm_option(app);
             } else {
-                sound_enqueue(&app->sound, "pausa", NULL, true, true);
-                oled_show_override(&app->oled, "pausa", "PAUSA", 3.0, false);
+                bool playing = mpd_toggle(&app->mpd);
+                if (playing) {
+                    sound_enqueue(&app->sound, "play", NULL, true, true);
+                    oled_show_override(&app->oled, "play", "PLAY", 2.0, false);
+                } else {
+                    sound_enqueue(&app->sound, "pausa", NULL, true, true);
+                    oled_show_override(&app->oled, "pausa", "PAUSA", 2.0, false);
+                }
             }
-        }
-    } else if (evt == GPIO_EVT_WHITE_SHORT) {
-        if (app->state == APP_VOLUMEN) {
-            app_adjust_volume(app, -5);
-        } else if (app->state == APP_MENU) {
-            app->menu_opt = (app->menu_opt + 1) % app->cfg.menu_count;
-            const char *nombre = app->cfg.menu_options[app->menu_opt];
-            char clip[24];
-            snprintf(clip, sizeof(clip), "opcion_%d", app->menu_opt + 1);
-            oled_show_override(&app->oled, "opcion", nombre, 3.0, true);
-            sound_enqueue(&app->sound, clip, NULL, true, true);
-        } else {
-            mpd_simple_cmd(&app->mpd, "next");
-            sound_enqueue(&app->sound, "siguiente", NULL, true, true);
-            oled_show_override(&app->oled, "siguiente", "SIGUIENTE", 3.0, false);
-        }
-    } else if (evt == GPIO_EVT_WHITE_LONG) {
-        if (app->state == APP_MENU) {
-            app->menu_opt = (app->menu_opt - 1 + app->cfg.menu_count) % app->cfg.menu_count;
-            const char *nombre = app->cfg.menu_options[app->menu_opt];
-            char clip[24];
-            snprintf(clip, sizeof(clip), "opcion_%d", app->menu_opt + 1);
-            oled_show_override(&app->oled, "opcion", nombre, 3.0, true);
-            sound_enqueue(&app->sound, clip, NULL, true, true);
-        } else if (app->state == APP_NORMAL) {
-            mpd_simple_cmd(&app->mpd, "previous");
-            sound_enqueue(&app->sound, "anterior", NULL, true, true);
-            oled_show_override(&app->oled, "anterior", "ANTERIOR", 3.0, false);
-        }
+            break;
+
+        case GPIO_EVT_BLACK_LONG:
+            if (app->state == APP_MENU || app->state == APP_VOLUMEN) {
+                app_exit_overlay_mode(app);
+            } else {
+                app->state = APP_MENU;
+                app->menu_opt = 0;
+                log_msg("Entrando en menu");
+                oled_show_menu(&app->oled, &app->cfg, 0);
+                sound_enqueue(&app->sound, "menu", "opcion_1", true, true);
+            }
+            break;
+
+        case GPIO_EVT_WHITE_SHORT:
+            if (app->state == APP_VOLUMEN) {
+                app_adjust_volume(app, -5);
+            } else if (app->state == APP_MENU) {
+                app_menu_step(app, -1);
+            } else {
+                mpd_simple_cmd(&app->mpd, "previous");
+                sound_enqueue(&app->sound, "anterior", NULL, true, true);
+                oled_show_override(&app->oled, "anterior", "ANTERIOR", 2.0, false);
+            }
+            break;
+
+        case GPIO_EVT_WHITE_LONG:
+            if (app->state == APP_VOLUMEN) {
+                app_adjust_volume(app, -10);
+            } else if (app->state == APP_MENU) {
+                app_exit_overlay_mode(app);
+            } else {
+                int vol = mpd_get_current_volume(&app->mpd);
+                sound_enqueue(&app->sound, "volumen_modo", NULL, true, true);
+                oled_show_volume(&app->oled, vol);
+                app->state = APP_VOLUMEN;
+                log_msg("Entrando directo en modo volumen");
+            }
+            break;
+
+        case GPIO_EVT_RED_SHORT:
+            if (app->state == APP_VOLUMEN) {
+                app_adjust_volume(app, +5);
+            } else if (app->state == APP_MENU) {
+                app_menu_step(app, +1);
+            } else {
+                mpd_simple_cmd(&app->mpd, "next");
+                sound_enqueue(&app->sound, "siguiente", NULL, true, true);
+                oled_show_override(&app->oled, "siguiente", "SIGUIENTE", 2.0, false);
+            }
+            break;
+
+        case GPIO_EVT_RED_LONG:
+            if (app->state == APP_VOLUMEN) {
+                app_adjust_volume(app, +10);
+            } else if (app->state == APP_MENU) {
+                app_menu_step(app, +1);
+            } else {
+                app_switch_oled_view(app);
+            }
+            break;
+
+        default:
+            break;
     }
 }
 
@@ -2254,7 +2578,6 @@ static void app_tick(MultimediaApp *app, double now) {
                 cava_start(&app->cava);
             } else {
                 app->phase_bars = false;
-                /* No se apaga CAVA de inmediato: ver el bloque de abajo. */
                 app->pause_since = now;
             }
         }
@@ -2264,7 +2587,7 @@ static void app_tick(MultimediaApp *app, double now) {
     /* CAVA vive mientras MPD reproduce, también durante las páginas de info:
        así /tmp/mpd.fifo se drena de forma continua y MPD no descarta audio al
        llenarse el pipe. Ese descarte era la causa de que el visualizador se
-       quedara ~24 s atrás por cada vuelta de páginas (60 s barras + 24 s info). */
+       quedara ~24 s atras por cada vuelta de paginas. */
     if (app->music_playing) {
         app->pause_since = 0.0;
         if (cava_is_dead(&app->cava)) {
@@ -2275,7 +2598,7 @@ static void app_tick(MultimediaApp *app, double now) {
         }
     } else if (atomic_load(&app->cava.running)) {
         /* Parado o en pausa: se mantiene un margen para no reiniciar CAVA por
-           microcortes; pasado el margen se apaga (ahorra ~23 % de un núcleo). */
+           microcortes; pasado el margen se apaga (ahorra ~23 % de un nucleo). */
         if (app->pause_since <= 0.0) {
             app->pause_since = now;
         } else if ((now - app->pause_since) >= CAVA_STOP_GRACE_SECONDS) {
@@ -2291,8 +2614,8 @@ static void app_tick(MultimediaApp *app, double now) {
             app->page_idx = 0;
             app->last_page_change = now;
             reset_mpd_scroll(&app->oled);
-            /* CAVA NO se detiene aquí: sigue drenando el FIFO mientras MPD
-               reproduce, aunque la OLED muestre páginas de información. */
+            /* CAVA NO se detiene aqui: sigue drenando el FIFO mientras MPD
+               reproduce, aunque la OLED muestre paginas de informacion. */
         }
     } else {
         double info_dur = (double)(app->cfg.ui_info_seconds_per_page * 6);

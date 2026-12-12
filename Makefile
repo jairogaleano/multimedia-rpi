@@ -8,7 +8,7 @@ LDFLAGS := -pie -Wl,-z,relro,-z,now
 # FreeType por pkg-config, con fallback por si no está instalado.
 FT_CFLAGS := $(shell pkg-config --cflags freetype2 2>/dev/null || echo "-I/usr/include/freetype2")
 FT_LIBS   := $(shell pkg-config --libs freetype2 2>/dev/null || echo "-lfreetype")
-LDLIBS    := $(FT_LIBS) -lpthread -lm
+LDLIBS    := $(FT_LIBS) -lpthread -lm -lrt
 
 TARGET  := multimedia
 SRC     := multimedia.c
@@ -20,15 +20,16 @@ all: $(TARGET)
 $(TARGET): $(SRC) Makefile
 	$(CC) $(CFLAGS) $(FT_CFLAGS) -o $@ $< $(LDFLAGS) $(LDLIBS)
 
-# Instala binario + configuración (los sonidos se generan con gen_sounds.py).
+# Instala binario + configuracion (los sonidos se generan con gen_sounds.py).
 install: $(TARGET)
 	install -d $(DESTDIR)$(PREFIX)/sounds
 	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/$(TARGET)
 	install -m 644 config.yaml $(DESTDIR)$(PREFIX)/config.yaml
+	install -m 644 cava_config $(DESTDIR)$(PREFIX)/cava_config
 
 # Instala la unit de systemd (requiere root).
 install-service:
-	install -m 644 services/multimedia.service $(DESTDIR)$(UNITDIR)/multimedia.service
+	install -m 644 multimedia.service $(DESTDIR)$(UNITDIR)/multimedia.service
 	systemctl daemon-reload
 
 clean:
