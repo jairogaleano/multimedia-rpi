@@ -1013,8 +1013,8 @@ static void oled_header_modern(OLEDDisplay *d, const char *titulo, int page_idx,
     int tw = oled_text_width(d, FONT_NORMAL, fit);
     int pill_w = tw + 8;
     if (pill_w < 24) pill_w = 24;
-    oled_fill_round_rect(d, 2, 1, pill_w, 12, 2, true);
-    oled_draw_text_color(d, FONT_NORMAL, 6, 1, fit, false);
+    oled_draw_round_rect(d, 2, 1, pill_w, 12, 2);
+    oled_draw_text_color(d, FONT_NORMAL, 6, 1, fit, true);
 
     if (playing) {
         oled_draw_icon(d, "play", 86, 6, 6);
