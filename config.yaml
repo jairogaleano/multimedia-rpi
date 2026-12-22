@@ -3,6 +3,8 @@ oled:
   width: 128
   height: 64
   i2c_bus: 1
+  # Apagar la OLED tras N segundos sin música sonando ni pulsaciones (0 = nunca).
+  idle_seconds: 600
 
 gpio:
   btn_black: 17       # Arriba: Play/Pausa · Larga: Menú · Confirmar/Salir

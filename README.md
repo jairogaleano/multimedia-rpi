@@ -22,7 +22,7 @@ Raspberry Pi:
 | Rojo | **5** (pin 29) | Siguiente (track) | Cambiar vista OLED |
 
 En **menú**: negro = confirmar/salir opción · blanco = opción anterior · rojo = opción siguiente.  
-Ambos juntos (≤ 200 ms) = entrar/salir menú o salir del modo volumen.
+Cada botón actúa de forma independiente (no hay combinación de dos botones en esta versión).
 
 ### Menú (5 opciones)
 
@@ -98,6 +98,14 @@ sudo systemctl daemon-reload
 ## Configuración (`config.yaml`)
 
 ```yaml
+oled:
+  i2c_address: 0x3C
+  width: 128
+  height: 64
+  i2c_bus: 1
+  # Apagar la OLED tras N segundos sin música sonando ni pulsaciones (0 = nunca).
+  idle_seconds: 600
+
 gpio:
   btn_black: 17   # Play/Pausa · Menú
   btn_white: 27   # Anterior · Volumen directo
@@ -106,6 +114,7 @@ gpio:
   long_press: 1.0
   min_press: 0.04
   poll_interval: 0.05
+  # both_window: 0.20   # inerte en v2.0 (cada botón actúa de forma independiente)
 
 mpd:
   host: localhost
@@ -114,11 +123,33 @@ mpd:
   favorite_artist: "Mägo de Oz"
   library_path: "biblioteca"
 
+ui:
+  bars_seconds: 60
+  info_seconds_per_page: 4
+  sleep_bars: 0.04
+  sleep_info: 0.30
+  sleep_mpd_scroll: 0.08
+  ttl_mpd: 2.0
+  check_mpd_interval: 5.0
+  ssd_mount_path: "/mnt/ssd-old"
+
+audio:
+  sounds_dir: "/home/plex/Documentos/multimedia/sounds"
+  mpg123: "mpg123"
+
 cava:
   config: "/home/plex/.config/cava/config"
   fifo: "/tmp/mpd.fifo"
   num_bars: 12
   ascii_max_range: 62
+
+menu:
+  options:
+    - "Radio HCJB"
+    - "Favoritos"
+    - "Aleatorio todo"
+    - "Volumen"
+    - "Detener"
 ```
 
 > **Nota:** si el botón rojo no está físicamente en GPIO 5 (pin 29), cambia `btn_red` en `config.yaml` antes de compilar.
