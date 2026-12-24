@@ -21,3 +21,6 @@ multimedia
 
 # Paquete de despliegue
 *.tar.gz
+
+# Copias de seguridad locales (no subir)
+*.bak-*
