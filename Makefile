@@ -14,6 +14,7 @@ TARGET  := multimedia
 SRC     := multimedia.c
 PREFIX  ?= /home/plex/Documentos/multimedia
 UNITDIR ?= /etc/systemd/system
+SERVICE_USER ?= $(shell id -un)
 
 all: $(TARGET)
 
@@ -26,9 +27,13 @@ install: $(TARGET)
 	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/$(TARGET)
 	install -m 644 config.yaml $(DESTDIR)$(PREFIX)/config.yaml
 
-# Instala la unit de systemd (requiere root).
-install-service:
-	install -m 644 multimedia.service $(DESTDIR)$(UNITDIR)/multimedia.service
+# Instala la unit de systemd (requiere root). Genera multimedia.service a partir de
+# multimedia.service.in sustituyendo @PREFIX@, @USER@ y @GROUP@ por los valores reales.
+install-service: multimedia.service.in
+	sed -e 's|@PREFIX@|$(PREFIX)|g' \
+	    -e 's|@USER@|$(SERVICE_USER)|g' \
+	    -e 's|@GROUP@|$(SERVICE_USER)|g' \
+	    $< | install -m 644 /dev/stdin $(DESTDIR)$(UNITDIR)/multimedia.service
 	systemctl daemon-reload
 
 clean:

@@ -61,7 +61,8 @@ En **menú**: negro = confirmar/salir opción · blanco = opción anterior · ro
 | `multimedia.c` | Fuente C11 |
 | `config.yaml` | Configuración (OLED, GPIO, MPD, menú, sonidos, espectro) |
 | `Makefile` | Compilación con `gcc`; targets `all`, `install`, `install-service`, `clean` |
-| `multimedia.service` | Unit de systemd (`User=plex`, `Restart=always`) |
+| `multimedia.service.in` | Plantilla de la unit de systemd (se genera `multimedia.service` al instalar con `make install-service`). |
+| `multimedia.service` | Unit de ejemplo generada con `PREFIX=/home/plex/Documentos/multimedia`, `USER=plex`. |
 | `gen_sounds.py` | Generador de sonidos MP3 (gTTS, español US ×1.5) — ejecutar tras clonar para crear `sounds/` |
 | `sounds/` | Clips MP3 generados con `gen_sounds.py` (36 archivos). **No está en el repo**: véase el paso de instalación. |
 | `README.md` | Este archivo |
@@ -84,11 +85,29 @@ make
 
 ### Instalar (requiere root)
 ```bash
-sudo make install        # binario + config.yaml en /home/plex/Documentos/multimedia/
-sudo make install-service # unit de systemd en /etc/systemd/system/
+sudo make install        # binario + config.yaml en $(PREFIX) (default: /home/plex/Documentos/multimedia/)
+sudo make install-service # unit de systemd en $(UNITDIR) (default: /etc/systemd/system/)
 sudo systemctl daemon-reload
 sudo systemctl restart multimedia.service
 sudo journalctl -u multimedia.service -f
+```
+
+El `Makefile` acepta variables para reubicar la instalación en cualquier usuario/carpeta:
+
+| Variable | Default | Qué controla |
+|----------|---------|--------------|
+| `PREFIX` | `/home/plex/Documentos/multimedia` | Carpeta de instalación (binario + config + sounds/) |
+| `UNITDIR` | `/etc/systemd/system` | Destino de la unit de systemd |
+| `SERVICE_USER` | `$(whoami)` (usuario que ejecuta `make`) | `User=`/`Group=` de la unit |
+
+Ejemplo para instalar como el usuario `pi` en su carpeta personal:
+
+```bash
+make PREFIX=/home/pi/multimedia SERVICE_USER=pi
+sudo make install PREFIX=/home/pi/multimedia SERVICE_USER=pi
+sudo make install-service PREFIX=/home/pi/multimedia SERVICE_USER=pi
+sudo systemctl daemon-reload
+sudo systemctl restart multimedia.service
 ```
 
 ### Generar los sonidos (MP3)
@@ -97,7 +116,7 @@ Los clips de audio TTS no se incluyen en el repositorio. Ejecuta `gen_sounds.py`
 ```bash
 python3 gen_sounds.py   # crea sounds/ con 36 MP3 (gTTS, español US ×1.5)
 ```
-El binario busca los sonidos en `sounds/` relativo al directorio de trabajo (configurable con `audio.sounds_dir` en `config.yaml`).
+El binario busca los sonidos en `sounds/` relativo al directorio de trabajo (configurable con `audio.sounds_dir` en `config.yaml`). Como systemd fija `WorkingDirectory` a la carpeta de instalación, `"sounds"` resuelve siempre a `<PREFIX>/sounds`.
 
 ### Desinstalar
 ```bash
@@ -148,7 +167,7 @@ ui:
   ssd_mount_path: "/mnt/ssd-old"
 
 audio:
-  sounds_dir: "/home/plex/Documentos/multimedia/sounds"
+  sounds_dir: "sounds"
   mpg123: "mpg123"
 
 espectro:

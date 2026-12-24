@@ -33,7 +33,7 @@ ui:
   ssd_mount_path: "/mnt/ssd-old"
 
 audio:
-  sounds_dir: "/home/plex/Documentos/multimedia/sounds"
+  sounds_dir: "sounds"
   mpg123: "mpg123"
 
 espectro:
