@@ -5,7 +5,7 @@
  *   * Pantalla OLED SSD1306 por /dev/i2c-1 (128x64, 0x3C) con FreeType2
  *   * Botones GPIO (negro 17, blanco 27) por /dev/gpiochip0 (<linux/gpio.h>)
  *   * Cliente MPD por socket TCP directo (sin subprocesos mpc)
- *   * Visualizador CAVA on-demand en hilo lector
+ *   * Visualizador de espectro nativo en C (FFT sobre /tmp/mpd.fifo)
  *   * Sonidos TTS (mpg123) en cola secuencial no bloqueante
  *
  * Compilar en Raspberry Pi:
@@ -54,12 +54,6 @@
 #define MAX_STR_LEN 256
 #define SOUND_QUEUE_CAP 16
 #define SOUND_MAX_CLIPS 4
-
-/* Margen que CAVA sigue vivo tras pausar/parar MPD antes de apagarlo.
-   Mientras MPD reproduce, CAVA debe estar SIEMPRE leyendo /tmp/mpd.fifo:
-   si no se drena, el pipe se llena (64 KB ≈ 0,37 s) y la salida fifo de MPD
-   descarta audio en silencio, dejando el visualizador atrás respecto al audio. */
-#define CAVA_STOP_GRACE_SECONDS 10.0
 
 /* OLED SSD1306: 128x64 como maximo (framebuffer estatico de 1024 B). */
 #define OLED_MAX_WIDTH 128
@@ -1479,189 +1473,195 @@ static void mpd_add_random_library(MPDController *m) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* CAVA (visualizador on-demand)                                             */
+/* Visualizador de espectro nativo en C (reemplaza a CAVA)                   */
 /* ------------------------------------------------------------------------- */
+#define FFT_SIZE 1024
+
 typedef struct {
-    char config_path[MAX_PATH_LEN];
     int num_bars;
+    int ascii_max;
     int latest_bars[MAX_BARS];
-    pid_t pid;
-    int pipe_fd;
-    char fifo_path[MAX_PATH_LEN];
-    atomic_bool running;
+    int fifo_fd;
+    bool fifo_open;
     bool available;
-    double last_start_ts;
-    double retry_after;
-    int fail_streak;
-    pthread_t thread;
-    bool thread_started;
-    pthread_mutex_t lock;
-} CAVAManager;
+    char fifo_path[MAX_PATH_LEN];
+    double last_fft_ts;
+} SpectrumAnalyzer;
 
-static void cava_init(CAVAManager *c, const AppConfig *cfg) {
-    memset(c, 0, sizeof(*c));
-    atomic_init(&c->running, false);
-    snprintf(c->config_path, sizeof(c->config_path), "%s", cfg->cava_config);
-    snprintf(c->fifo_path, sizeof(c->fifo_path), "%s", cfg->cava_fifo);
-    c->num_bars = cfg->cava_num_bars;
-    c->pid = -1;
-    c->pipe_fd = -1;
-    pthread_mutex_init(&c->lock, NULL);
+static void spectrum_init(SpectrumAnalyzer *s, const AppConfig *cfg) {
+    memset(s, 0, sizeof(*s));
+    s->num_bars = cfg->cava_num_bars;
+    s->ascii_max = cfg->cava_ascii_max;
+    s->fifo_fd = -1;
+    s->fifo_open = false;
+    s->available = true;
+    s->last_fft_ts = 0.0;
+    snprintf(s->fifo_path, sizeof(s->fifo_path), "%s", cfg->cava_fifo);
 
-    bool has_bin = binary_exists("cava");
-    bool has_cfg = (access(c->config_path, R_OK) == 0);
-    c->available = has_bin && has_cfg;
-    if (!has_bin) {
-        log_msg("WARN: binario 'cava' no encontrado en PATH; visualizador deshabilitado");
-    } else if (!has_cfg) {
-        log_msg("WARN: config CAVA no encontrada en '%s'; visualizador deshabilitado", c->config_path);
-    } else if (access(c->fifo_path, F_OK) != 0) {
+    if (access(cfg->cava_fifo, F_OK) != 0) {
         log_msg("WARN: FIFO '%s' no existe; el visualizador se verá a cero hasta que MPD lo cree",
-                c->fifo_path);
+                cfg->cava_fifo);
+        s->available = false;
+    }
+    log_msg("Visualizador de espectro nativo (C) inicializado: %d barras, rango %d",
+            s->num_bars, s->ascii_max);
+}
+
+/* FFT radix-2 in-place, decimation-in-time. Input: arreglo de 'n' complejos (real/imag). */
+static void fft_radix2(double *real, double *imag, int n) {
+    if (n <= 1) return;
+
+    /* Bit-reversal permutation */
+    for (int i = 1, j = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            double tr = real[i], ti = imag[i];
+            real[i] = real[j]; imag[i] = imag[j];
+            real[j] = tr; imag[j] = ti;
+        }
+    }
+
+    /* Mariposas */
+    for (int len = 2; len <= n; len <<= 1) {
+        double ang = -2.0 * M_PI / len;
+        double wlen_r = cos(ang), wlen_i = sin(ang);
+        for (int i = 0; i < n; i += len) {
+            double w_r = 1.0, w_i = 0.0;
+            int half = len >> 1;
+            for (int j = 0; j < half; j++) {
+                int k = i + j;
+                int l = i + j + half;
+                double tr = real[l] * w_r - imag[l] * w_i;
+                double ti = real[l] * w_i + imag[l] * w_r;
+                real[l] = real[k] - tr;
+                imag[l] = imag[k] - ti;
+                real[k] += tr;
+                imag[k] += ti;
+                double nxt_wr = w_r * wlen_r - w_i * wlen_i;
+                double nxt_wi = w_r * wlen_i + w_i * wlen_r;
+                w_r = nxt_wr;
+                w_i = nxt_wi;
+            }
+        }
     }
 }
 
-static void *cava_reader_thread(void *arg) {
-    CAVAManager *c = (CAVAManager *)arg;
-    FILE *fp = fdopen(c->pipe_fd, "r");
-    if (!fp) return NULL;
-
-    char line[1024];
-    int parsed[MAX_BARS];
-    while (atomic_load(&c->running) && fgets(line, sizeof(line), fp)) {
-        int count = 0;
-        char *p = line;
-        while (*p && count < c->num_bars) {
-            while (*p && (*p == ' ' || *p == ';' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
-            if (!*p) break;
-            char *end = NULL;
-            long val = strtol(p, &end, 10);
-            if (end == p) break;
-            parsed[count++] = (int)val;
-            p = end;
-        }
-        if (count == c->num_bars) {
-            pthread_mutex_lock(&c->lock);
-            memcpy(c->latest_bars, parsed, (size_t)c->num_bars * sizeof(int));
-            pthread_mutex_unlock(&c->lock);
-        }
+/* Ventana de Hann */
+static void apply_hann_window(double *samples, int n) {
+    for (int i = 0; i < n; i++) {
+        samples[i] *= 0.5 * (1.0 - cos(2.0 * M_PI * i / (n - 1)));
     }
-    fclose(fp);
-    return NULL;
 }
 
-static void cava_start(CAVAManager *c) {
-    if (!c->available || atomic_load(&c->running)) return;
+/* Lee PCM 16-bit estéreo 44100 Hz del FIFO y calcula barras de espectro */
+static void spectrum_update(SpectrumAnalyzer *s) {
+    if (!s->available) {
+        memset(s->latest_bars, 0, sizeof(s->latest_bars));
+        return;
+    }
+
     double now = now_sec();
-    if (now < c->retry_after) return;
+    if (now - s->last_fft_ts < 0.04) {  /* ~25 fps */
+        return;
+    }
+    s->last_fft_ts = now;
 
-    pthread_mutex_lock(&c->lock);
-    memset(c->latest_bars, 0, sizeof(c->latest_bars));
-    pthread_mutex_unlock(&c->lock);
+    /* Abrir FIFO si no está abierto */
+    if (s->fifo_fd < 0) {
+        s->fifo_fd = open(s->available ? s->fifo_path : "", O_RDONLY | O_NONBLOCK);
+        if (s->fifo_fd < 0) {
+            s->fifo_open = false;
+            memset(s->latest_bars, 0, sizeof(s->latest_bars));
+            return;
+        }
+        s->fifo_open = true;
+    }
 
-    int fds[2];
-    if (pipe(fds) < 0) {
-        log_msg("ERROR pipe CAVA: %s", strerror(errno));
+    /* Leer un bloque de PCM: FFT_SIZE muestras estéreo = 2 * FFT_SIZE int16 */
+    int16_t pcm[FFT_SIZE * 2];
+    ssize_t total = 0;
+    while (total < (ssize_t)(FFT_SIZE * 2 * sizeof(int16_t))) {
+        ssize_t r = read(s->fifo_fd, (char *)pcm + total,
+                         (size_t)(FFT_SIZE * 2 * sizeof(int16_t)) - total);
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            /* Error: cerrar y reintentar */
+            close(s->fifo_fd);
+            s->fifo_fd = -1;
+            s->fifo_open = false;
+            memset(s->latest_bars, 0, sizeof(s->latest_bars));
+            return;
+        }
+        if (r == 0) break;  /* EOF temporal (sin escritor) */
+        total += r;
+    }
+
+    int samples_read = total / (2 * sizeof(int16_t));
+    if (samples_read < FFT_SIZE) {
+        /* No hay suficientes datos: ceros */
+        memset(s->latest_bars, 0, sizeof(s->latest_bars));
         return;
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(fds[0]);
-        close(fds[1]);
-        log_msg("ERROR fork CAVA: %s", strerror(errno));
-        return;
+    /* Extraer canal izquierdo (primer canal de cada par estéreo) y aplicar ventana */
+    double samples[FFT_SIZE];
+    for (int i = 0; i < FFT_SIZE; i++) {
+        samples[i] = (double)pcm[i * 2];
+    }
+    apply_hann_window(samples, FFT_SIZE);
+
+    /* FFT */
+    double real[FFT_SIZE], imag[FFT_SIZE];
+    for (int i = 0; i < FFT_SIZE; i++) {
+        real[i] = samples[i];
+        imag[i] = 0.0;
+    }
+    fft_radix2(real, imag, FFT_SIZE);
+
+    /* Calcular magnitudes y mapear a barras logarítmicas (40-16000 Hz) */
+    /* Cada bin cubre 44100/1024 ≈ 43.07 Hz.
+       Mapeamos 12 barras en escala logarítmica sobre los bins 1..512 (hasta Nyquist). */
+    double mag[FFT_SIZE / 2];
+    for (int i = 0; i < FFT_SIZE / 2; i++) {
+        mag[i] = sqrt(real[i] * real[i] + imag[i] * imag[i]) / (double)FFT_SIZE;
     }
 
-    if (pid == 0) {
-        dup2(fds[1], STDOUT_FILENO);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
+    /* Rangos de frecuencias para 12 barras (escala logarítmica aproximada) */
+    /* Bin 0 = DC, se ignora. Bin 512 = Nyquist (22050 Hz). */
+    static const double band_lo[] = {40, 60, 90, 130, 190, 280, 410, 600, 880, 1300, 1900, 2800};
+    static const double band_hi[] = {60, 90, 130, 190, 280, 410, 600, 880, 1300, 1900, 2800, 4200};
+    double bin_width = 44100.0 / (double)FFT_SIZE;
+
+    for (int b = 0; b < s->num_bars && b < MAX_BARS; b++) {
+        int start_bin = (int)(band_lo[b] / bin_width);
+        int end_bin = (int)(band_hi[b] / bin_width);
+        if (start_bin < 1) start_bin = 1;
+        if (end_bin > FFT_SIZE / 2) end_bin = FFT_SIZE / 2;
+        if (end_bin <= start_bin) end_bin = start_bin + 1;
+
+        double peak = 0.0;
+        for (int i = start_bin; i < end_bin; i++) {
+            if (mag[i] > peak) peak = mag[i];
         }
-        close(fds[0]);
-        close(fds[1]);
-        char *argv[] = {"cava", "-p", c->config_path, NULL};
-        execvp("cava", argv);
-        _exit(127);
-    }
 
-    close(fds[1]);
-    c->pid = pid;
-    c->pipe_fd = fds[0];
-    atomic_store(&c->running, true);
-    c->last_start_ts = now;
-    if (pthread_create(&c->thread, NULL, cava_reader_thread, c) == 0) {
-        c->thread_started = true;
-    } else {
-        atomic_store(&c->running, false);
-        close(c->pipe_fd);
-        c->pipe_fd = -1;
-        kill(c->pid, SIGTERM);
-        waitpid(c->pid, NULL, 0);
-        c->pid = -1;
+        /* Convertir a escala ASCII 0..ascii_max con respuesta logarítmica */
+        double val = peak * 4.0;  /* factor de ganancia */
+        if (val < 0.001) val = 0.001;
+        double db = 20.0 * log10(val);
+        /* db va de -inf a ~0; mapeamos -60..0 dB a 0..ascii_max */
+        if (db <= -60.0) db = -60.0;
+        if (db > 0.0) db = 0.0;
+        int bar = (int)(((db + 60.0) / 60.0) * (double)s->ascii_max);
+        if (bar < 0) bar = 0;
+        if (bar > s->ascii_max) bar = s->ascii_max;
+        s->latest_bars[b] = bar;
     }
 }
 
-static void cava_stop(CAVAManager *c) {
-    if (!atomic_load(&c->running) && c->pid < 0) return;
-    atomic_store(&c->running, false);
-    if (c->pid > 0) {
-        kill(c->pid, SIGTERM);
-        for (int i = 0; i < 30; i++) {
-            int st = 0;
-            if (waitpid(c->pid, &st, WNOHANG) > 0) {
-                c->pid = -1;
-                break;
-            }
-            sleep_sec(0.05);
-        }
-        if (c->pid > 0) {
-            kill(c->pid, SIGKILL);
-            waitpid(c->pid, NULL, 0);
-            c->pid = -1;
-        }
-    }
-    if (c->thread_started) {
-        pthread_join(c->thread, NULL);
-        c->thread_started = false;
-    } else if (c->pipe_fd >= 0) {
-        close(c->pipe_fd);
-    }
-    c->pipe_fd = -1;
-    pthread_mutex_lock(&c->lock);
-    memset(c->latest_bars, 0, sizeof(c->latest_bars));
-    pthread_mutex_unlock(&c->lock);
-}
-
-static bool cava_is_dead(CAVAManager *c) {
-    if (c->pid <= 0) return false;
-    int st = 0;
-    pid_t r = waitpid(c->pid, &st, WNOHANG);
-    if (r > 0) {
-        c->pid = -1;
-        double lived = now_sec() - c->last_start_ts;
-        if (lived < 2.0) {
-            c->fail_streak++;
-            double backoff = (c->fail_streak >= 3) ? 30.0 : 5.0;
-            c->retry_after = now_sec() + backoff;
-            if (c->fail_streak == 1 || c->fail_streak == 3) {
-                log_msg("WARN: CAVA terminó prematuramente; reintento en %.0fs", backoff);
-            }
-        } else {
-            c->fail_streak = 0;
-            c->retry_after = 0.0;
-        }
-        return true;
-    }
-    return false;
-}
-
-static void cava_snapshot(CAVAManager *c, int *out_bars) {
-    pthread_mutex_lock(&c->lock);
-    memcpy(out_bars, c->latest_bars, (size_t)c->num_bars * sizeof(int));
-    pthread_mutex_unlock(&c->lock);
+static void spectrum_snapshot(SpectrumAnalyzer *s, int *out_bars) {
+    memcpy(out_bars, s->latest_bars, (size_t)s->num_bars * sizeof(int));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2340,7 +2340,7 @@ static void on_sigterm(int sig) {
 typedef struct {
     AppConfig cfg;
     OLEDDisplay oled;
-    CAVAManager cava;
+    SpectrumAnalyzer spectrum;
     MPDController mpd;
     SoundPlayer sound;
     GPIOController gpio;
@@ -2400,13 +2400,11 @@ static void app_switch_oled_view(MultimediaApp *app) {
         app->page_idx = 0;
         app->last_page_change = now;
         reset_mpd_scroll(&app->oled);
-        cava_stop(&app->cava);
         log_msg("Vista OLED manual: páginas de información");
     } else if (app->music_playing && app->page_idx == 5) {
         app->phase_bars = true;
         app->phase_start = now;
-        cava_start(&app->cava);
-        log_msg("Vista OLED manual: espectro CAVA");
+        log_msg("Vista OLED manual: espectro nativo (C)");
     } else {
         app->page_idx = (app->page_idx + 1) % 6;
         app->phase_start = now;
@@ -2563,8 +2561,8 @@ static void app_render(MultimediaApp *app, double now) {
 
     if (app->phase_bars && app->music_playing) {
         int bars[MAX_BARS];
-        cava_snapshot(&app->cava, bars);
-        oled_draw_bars(&app->oled, bars, app->cava.num_bars, app->cfg.cava_ascii_max);
+        spectrum_snapshot(&app->spectrum, bars);
+        oled_draw_bars(&app->oled, bars, app->spectrum.num_bars, app->cfg.cava_ascii_max);
     } else {
         oled_draw_info_page(&app->oled, app->page_idx, &app->metrics, &app->mpd, &app->cfg);
     }
@@ -2582,7 +2580,6 @@ static void app_tick(MultimediaApp *app, double now) {
             if (nuevo) {
                 app->phase_bars = true;
                 app->pause_since = 0.0;
-                cava_start(&app->cava);
             } else {
                 app->phase_bars = false;
                 app->pause_since = now;
@@ -2591,26 +2588,15 @@ static void app_tick(MultimediaApp *app, double now) {
         app->last_mpd_check = now;
     }
 
-    /* CAVA vive mientras MPD reproduce, también durante las páginas de info:
-       así /tmp/mpd.fifo se drena de forma continua y MPD no descarta audio al
-       llenarse el pipe. Ese descarte era la causa de que el visualizador se
-       quedara ~24 s atras por cada vuelta de paginas. */
+    /* El visualizador nativo drena /tmp/mpd.fifo continuamente mientras MPD
+       reproduce, así que MPD nunca descarta audio por falta de lector y el
+       espectro va sincronizado con el audio. */
     if (app->music_playing) {
         app->pause_since = 0.0;
-        if (cava_is_dead(&app->cava)) {
-            cava_stop(&app->cava);
-        }
-        if (!atomic_load(&app->cava.running)) {
-            cava_start(&app->cava);
-        }
-    } else if (atomic_load(&app->cava.running)) {
-        /* Parado o en pausa: se mantiene un margen para no reiniciar CAVA por
-           microcortes; pasado el margen se apaga (ahorra ~23 % de un nucleo). */
+        spectrum_update(&app->spectrum);
+    } else {
         if (app->pause_since <= 0.0) {
             app->pause_since = now;
-        } else if ((now - app->pause_since) >= CAVA_STOP_GRACE_SECONDS) {
-            cava_stop(&app->cava);
-            app->pause_since = 0.0;
         }
     }
 
@@ -2638,7 +2624,7 @@ static void app_tick(MultimediaApp *app, double now) {
             app->page_idx = 0;
             app->last_page_change = now;
             reset_mpd_scroll(&app->oled);
-            /* CAVA NO se detiene aqui: sigue drenando el FIFO mientras MPD
+            /* El visualizador nativo sigue drenando el FIFO mientras MPD
                reproduce, aunque la OLED muestre paginas de informacion. */
         }
     } else {
@@ -2688,7 +2674,7 @@ int main(int argc, char **argv) {
     }
 
     oled_init(&app.oled, &app.cfg);
-    cava_init(&app.cava, &app.cfg);
+    spectrum_init(&app.spectrum, &app.cfg);
     mpd_init(&app.mpd, &app.cfg);
     sound_init(&app.sound, &app.cfg, &app.mpd);
     gpio_init(&app.gpio, &app.cfg);
@@ -2710,7 +2696,7 @@ int main(int argc, char **argv) {
 
     log_msg("Deteniendo multimedia...");
     sound_shutdown(&app.sound);
-    cava_stop(&app.cava);
+    memset(app.spectrum.latest_bars, 0, sizeof(app.spectrum.latest_bars));
     oled_shutdown(&app.oled);
     gpio_shutdown(&app.gpio);
     log_msg("Multimedia unificado detenido.");
