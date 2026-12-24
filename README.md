@@ -62,11 +62,11 @@ En **menú**: negro = confirmar/salir opción · blanco = opción anterior · ro
 | `config.yaml` | Configuración (OLED, GPIO, MPD, menú, sonidos, espectro) |
 | `Makefile` | Compilación con `gcc`; targets `all`, `install`, `install-service`, `clean` |
 | `multimedia.service` | Unit de systemd (`User=plex`, `Restart=always`) |
-| `gen_sounds.py` | Generador de sonidos MP3 (gTTS, español US ×1.5) |
-| `sounds/` | Clips MP3 generados (36 archivos) |
+| `gen_sounds.py` | Generador de sonidos MP3 (gTTS, español US ×1.5) — ejecutar tras clonar para crear `sounds/` |
+| `sounds/` | Clips MP3 generados con `gen_sounds.py` (36 archivos). **No está en el repo**: véase el paso de instalación. |
 | `README.md` | Este archivo |
 
-> Nota: `cava` ya no es necesario. El visualizador es nativo en C.
+> Nota: `cava` ya no es necesario. El visualizador de espectro es nativo en C.
 
 ---
 
@@ -90,6 +90,14 @@ sudo systemctl daemon-reload
 sudo systemctl restart multimedia.service
 sudo journalctl -u multimedia.service -f
 ```
+
+### Generar los sonidos (MP3)
+Los clips de audio TTS no se incluyen en el repositorio. Ejecuta `gen_sounds.py` tras la instalación:
+
+```bash
+python3 gen_sounds.py   # crea sounds/ con 36 MP3 (gTTS, español US ×1.5)
+```
+El binario busca los sonidos en `sounds/` relativo al directorio de trabajo (configurable con `audio.sounds_dir` en `config.yaml`).
 
 ### Desinstalar
 ```bash

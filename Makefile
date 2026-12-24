@@ -25,7 +25,6 @@ install: $(TARGET)
 	install -d $(DESTDIR)$(PREFIX)/sounds
 	install -m 755 $(TARGET) $(DESTDIR)$(PREFIX)/$(TARGET)
 	install -m 644 config.yaml $(DESTDIR)$(PREFIX)/config.yaml
-	install -m 644 cava_config $(DESTDIR)$(PREFIX)/cava_config
 
 # Instala la unit de systemd (requiere root).
 install-service:

@@ -36,8 +36,7 @@ audio:
   sounds_dir: "/home/plex/Documentos/multimedia/sounds"
   mpg123: "mpg123"
 
-cava:
-  config: "/home/plex/.config/cava/config"
+espectro:
   num_bars: 12
   ascii_max_range: 62
 

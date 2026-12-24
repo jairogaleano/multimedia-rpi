@@ -154,10 +154,9 @@ typedef struct {
     char audio_sounds_dir[MAX_PATH_LEN];
     char audio_mpg123[128];
 
-    char cava_config[MAX_PATH_LEN];
-    char cava_fifo[MAX_PATH_LEN];
-    int cava_num_bars;
-    int cava_ascii_max;
+    char espectro_fifo[MAX_PATH_LEN];
+    int espectro_num_bars;
+    int espectro_ascii_max;
 
     char menu_options[MAX_MENU_OPTS][64];
     int menu_count;
@@ -244,10 +243,9 @@ static void config_init_defaults(AppConfig *cfg, const char *base_dir) {
     snprintf(cfg->audio_sounds_dir, sizeof(cfg->audio_sounds_dir), "%.490s/sounds", base_dir);
     snprintf(cfg->audio_mpg123, sizeof(cfg->audio_mpg123), "mpg123");
 
-    snprintf(cfg->cava_config, sizeof(cfg->cava_config), "/home/plex/.config/cava/config");
-    snprintf(cfg->cava_fifo, sizeof(cfg->cava_fifo), "/tmp/mpd.fifo");
-    cfg->cava_num_bars = 12;
-    cfg->cava_ascii_max = 62;
+    snprintf(cfg->espectro_fifo, sizeof(cfg->espectro_fifo), "/tmp/mpd.fifo");
+    cfg->espectro_num_bars = 12;
+    cfg->espectro_ascii_max = 62;
 
     const char *def_opts[] = {"Radio HCJB", "Favoritos", "Aleatorio todo", "Volumen", "Detener"};
     cfg->menu_count = 5;
@@ -348,16 +346,15 @@ static void config_load_yaml(AppConfig *cfg, const char *path) {
         } else if (strcmp(section, "audio") == 0) {
             if (strcmp(key, "sounds_dir") == 0) snprintf(cfg->audio_sounds_dir, sizeof(cfg->audio_sounds_dir), "%s", val);
             else if (strcmp(key, "mpg123") == 0) snprintf(cfg->audio_mpg123, sizeof(cfg->audio_mpg123), "%s", val);
-        } else if (strcmp(section, "cava") == 0) {
-            if (strcmp(key, "config") == 0) snprintf(cfg->cava_config, sizeof(cfg->cava_config), "%s", val);
-            else if (strcmp(key, "fifo") == 0) snprintf(cfg->cava_fifo, sizeof(cfg->cava_fifo), "%s", val);
-            else if (strcmp(key, "num_bars") == 0) cfg->cava_num_bars = atoi(val);
-            else if (strcmp(key, "ascii_max_range") == 0) cfg->cava_ascii_max = atoi(val);
+        } else if (strcmp(section, "espectro") == 0) {
+            if (strcmp(key, "fifo") == 0) snprintf(cfg->espectro_fifo, sizeof(cfg->espectro_fifo), "%s", val);
+            else if (strcmp(key, "num_bars") == 0) cfg->espectro_num_bars = atoi(val);
+            else if (strcmp(key, "ascii_max_range") == 0) cfg->espectro_ascii_max = atoi(val);
         }
     }
     fclose(f);
-    if (cfg->cava_num_bars < 1) cfg->cava_num_bars = 12;
-    if (cfg->cava_num_bars > MAX_BARS) cfg->cava_num_bars = MAX_BARS;
+    if (cfg->espectro_num_bars < 1) cfg->espectro_num_bars = 12;
+    if (cfg->espectro_num_bars > MAX_BARS) cfg->espectro_num_bars = MAX_BARS;
     if (cfg->menu_count == 0) {
         snprintf(cfg->menu_options[0], 64, "Radio HCJB");
         cfg->menu_count = 1;
@@ -1490,17 +1487,17 @@ typedef struct {
 
 static void spectrum_init(SpectrumAnalyzer *s, const AppConfig *cfg) {
     memset(s, 0, sizeof(*s));
-    s->num_bars = cfg->cava_num_bars;
-    s->ascii_max = cfg->cava_ascii_max;
+    s->num_bars = cfg->espectro_num_bars;
+    s->ascii_max = cfg->espectro_ascii_max;
     s->fifo_fd = -1;
     s->fifo_open = false;
     s->available = true;
     s->last_fft_ts = 0.0;
-    snprintf(s->fifo_path, sizeof(s->fifo_path), "%s", cfg->cava_fifo);
+    snprintf(s->fifo_path, sizeof(s->fifo_path), "%s", cfg->espectro_fifo);
 
-    if (access(cfg->cava_fifo, F_OK) != 0) {
+    if (access(cfg->espectro_fifo, F_OK) != 0) {
         log_msg("WARN: FIFO '%s' no existe; el visualizador se verá a cero hasta que MPD lo cree",
-                cfg->cava_fifo);
+                cfg->espectro_fifo);
         s->available = false;
     }
     log_msg("Visualizador de espectro nativo (C) inicializado: %d barras, rango %d",
@@ -2562,7 +2559,7 @@ static void app_render(MultimediaApp *app, double now) {
     if (app->phase_bars && app->music_playing) {
         int bars[MAX_BARS];
         spectrum_snapshot(&app->spectrum, bars);
-        oled_draw_bars(&app->oled, bars, app->spectrum.num_bars, app->cfg.cava_ascii_max);
+        oled_draw_bars(&app->oled, bars, app->spectrum.num_bars, app->cfg.espectro_ascii_max);
     } else {
         oled_draw_info_page(&app->oled, app->page_idx, &app->metrics, &app->mpd, &app->cfg);
     }
