@@ -98,7 +98,12 @@ El `Makefile` acepta variables para reubicar la instalación en cualquier usuari
 |----------|---------|--------------|
 | `PREFIX` | `/home/plex/Documentos/multimedia` | Carpeta de instalación (binario + config + sounds/) |
 | `UNITDIR` | `/etc/systemd/system` | Destino de la unit de systemd |
-| `SERVICE_USER` | `$(whoami)` (usuario que ejecuta `make`) | `User=`/`Group=` de la unit |
+| `SERVICE_USER` | `$(shell id -un)`, o `SUDO_USER` si se ejecuta con `sudo` | `User=`/`Group=` de la unit |
+
+> **Nota con `sudo`:** en algunos sistemas `sudo` no exporta `SUDO_USER` al entorno de `make`, por lo que `SERVICE_USER` puede resolver a `root`. Siempre pásalo explícitamente al instalar con `sudo`:
+> ```bash
+> sudo make install-service SERVICE_USER=plex
+> ```
 
 Ejemplo para instalar como el usuario `pi` en su carpeta personal:
 
