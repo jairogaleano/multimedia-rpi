@@ -14,7 +14,9 @@ TARGET  := multimedia
 SRC     := multimedia.c
 PREFIX  ?= /home/plex/Documentos/multimedia
 UNITDIR ?= /etc/systemd/system
-SERVICE_USER ?= $(shell id -un)
+# Usuario/grupo para la unit: si se ejecuta con sudo, usa SUDO_USER (el
+# usuario original); si no, el usuario que ejecuta make.
+SERVICE_USER ?= $(if $(SUDO_USER),$(SUDO_USER),$(shell id -un))
 
 all: $(TARGET)
 
