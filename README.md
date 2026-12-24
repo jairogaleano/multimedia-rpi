@@ -1,17 +1,27 @@
-# Multimedia Unificado (Raspberry Pi 3B) — versión revisada
+# Multimedia Unificado (Raspberry Pi 3B) — versión 2.1
 
-Controlador ligero en C (un único proceso, ~2-4 MB RAM) que gestiona en la
+Controlador ligero en C (un único proceso, ~4 MB RAM) que gestiona en la
 Raspberry Pi:
 
 - **Pantalla OLED SSD1306** por I2C (`/dev/i2c-1`, 128×64, dirección `0x3C`) con FreeType2.
 - **Botones GPIO** por `/dev/gpiochip0` (`<linux/gpio.h>`): 3 botones (negro, blanco, rojo).
 - **Cliente MPD** por socket TCP directo (sin subprocesos `mpc`).
-- **Visualizador CAVA** on-demand (se lanza y para automáticamente con la música).
+- **Visualizador de espectro nativo en C** (FFT radix-2 1024 puntos sobre `/tmp/mpd.fifo`, sin proceso externo).
 - **Sonidos TTS** (mpg123) en cola secuencial no bloqueante.
 
 ---
 
-## Cambios de esta revisión
+## Cambios de esta revisión (v2.1)
+
+### Migración de CAVA a visualizador nativo en C
+Se eliminó la dependencia del proceso externo `cava`. El espectro ahora se calcula dentro del mismo binario `multimedia`:
+
+| Aspecto | Antes (CAVA) | Después (C nativo) |
+|---------|-------------|-------------------|
+| Proceso | `cava` externo (hijo de `multimedia`) | Integrado en `multimedia.c` |
+| Fuente | `/tmp/mpd.fifo` (proceso aparte) | `/tmp/mpd.fifo` (lectura directa) |
+| CPU con música | ~23% de un núcleo | ~2-3% de un núcleo |
+| Sincronización | Tendía a desfase ~24 s | Sincronizado (drena FIFO continuamente) |
 
 ### Interfaz de botones (3 botones)
 
@@ -21,8 +31,7 @@ Raspberry Pi:
 | Blanco | 27 | Anterior (track) | Entrar modo volumen directo (−5 / −10) |
 | Rojo | **5** (pin 29) | Siguiente (track) | Cambiar vista OLED |
 
-En **menú**: negro = confirmar/salir opción · blanco = opción anterior · rojo = opción siguiente.  
-Cada botón actúa de forma independiente (no hay combinación de dos botones en esta versión).
+En **menú**: negro = confirmar/salir opción · blanco = opción anterior · rojo = opción siguiente.
 
 ### Menú (5 opciones)
 
@@ -32,20 +41,16 @@ Cada botón actúa de forma independiente (no hay combinación de dos botones en
 4. Volumen  
 5. Detener  
 
----
-
-## Mejoras reintegradas del código anterior (desplegado en la RPi)
-
-Estas mejoras del código vigente se aplicaron sobre la nueva interfaz:
+### Mejoras adicionales
 
 | Mejora | Qué soluciona |
 |--------|---------------|
-| **CAVA keepalive** (`CAVA_STOP_GRACE_SECONDS = 10 s`) | Evita que el visualizador se desincronice ~24 s tras pausas/paradas: CAVA sigue drenando `/tmp/mpd.fifo` mientras MPD reproduce, incluso en las páginas de información de la OLED. |
-| **`atomic_bool`** (`CAVAManager.running`, `SoundPlayer.stop`) | Elimina la *data race* entre el hilo de sonido y el hilo principal. |
-| **Caché de glifos FreeType** (192 slots por fuente) | Menos CPU en la OLED al rasterizar texto repetidamente. |
-| **Acotado de geometría OLED** | `oled_width` / `oled_height` se validan desde `config.yaml` (máximo 128×64) para no desbordar el framebuffer estático (1024 B). |
-| **Hardening de compilación** | PIE, `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, `-Wl,-z,relro,-z,now`, `-Wformat=2 -Wshadow`. |
-| **Targets `install` / `install-service`** | Instalación limpia del binario, configuración y unit de systemd. |
+| **Idle-off de la OLED** (`oled_idle_seconds = 600 s`) | Apaga la pantalla tras 10 min sin música ni botones; reenciende al instante con actividad |
+| **`atomic_bool`** | Elimina data race entre hilos de sonido y principal |
+| **Caché de glifos FreeType** (192 slots por fuente) | Menos CPU en la OLED al rasterizar texto |
+| **Acotado de geometría OLED** | `oled_width` / `oled_height` validados desde `config.yaml` |
+| **Hardening de compilación** | PIE, stack protector, FORTIFY, RELRO/BIND_NOW |
+| **Targets `install` / `install-service`** | Instalación limpia del binario, configuración y unit de systemd |
 
 ---
 
@@ -54,12 +59,14 @@ Estas mejoras del código vigente se aplicaron sobre la nueva interfaz:
 | Archivo | Qué es |
 |---------|--------|
 | `multimedia.c` | Fuente C11 |
-| `config.yaml` | Configuración (OLED, GPIO, MPD, menú, sonidos, CAVA) |
+| `config.yaml` | Configuración (OLED, GPIO, MPD, menú, sonidos, espectro) |
 | `Makefile` | Compilación con `gcc`; targets `all`, `install`, `install-service`, `clean` |
-| `cava_config` | Configuración de CAVA (12 barras, rango ASCII 62, sin ecualizador) |
 | `multimedia.service` | Unit de systemd (`User=plex`, `Restart=always`) |
 | `gen_sounds.py` | Generador de sonidos MP3 (gTTS, español US ×1.5) |
+| `sounds/` | Clips MP3 generados (36 archivos) |
 | `README.md` | Este archivo |
+
+> Nota: `cava` ya no es necesario. El visualizador es nativo en C.
 
 ---
 
@@ -67,7 +74,7 @@ Estas mejoras del código vigente se aplicaron sobre la nueva interfaz:
 
 ### Requisitos
 ```bash
-sudo apt install -y build-essential libfreetype-dev pkg-config mpg123 cava
+sudo apt install -y build-essential libfreetype-dev pkg-config mpg123
 ```
 
 ### Compilar
@@ -77,7 +84,7 @@ make
 
 ### Instalar (requiere root)
 ```bash
-sudo make install        # binario + config.yaml + cava_config en /home/plex/Documentos/multimedia/
+sudo make install        # binario + config.yaml en /home/plex/Documentos/multimedia/
 sudo make install-service # unit de systemd en /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl restart multimedia.service
@@ -114,7 +121,6 @@ gpio:
   long_press: 1.0
   min_press: 0.04
   poll_interval: 0.05
-  # both_window: 0.20   # inerte en v2.0 (cada botón actúa de forma independiente)
 
 mpd:
   host: localhost
@@ -137,9 +143,7 @@ audio:
   sounds_dir: "/home/plex/Documentos/multimedia/sounds"
   mpg123: "mpg123"
 
-cava:
-  config: "/home/plex/.config/cava/config"
-  fifo: "/tmp/mpd.fifo"
+espectro:
   num_bars: 12
   ascii_max_range: 62
 
@@ -164,11 +168,10 @@ sudo journalctl -u multimedia.service -f      # logs en vivo
 systemctl --failed                             # verificar 0 units fallidas
 ```
 
-Consumo típico: **~4,3 MB RSS**, ~1,1–1,3 % de un núcleo en reposo, ~23 % solo mientras suena música (CAVA).
+Consumo típico: **~4,3 MB RSS**, ~1,1–1,3 % de un núcleo en reposo, ~2–3 % con música (espectro FFT).
 
 ---
 
 ## Rollback
 
-Si algo falla, el código anterior está en:
-`/home/xairo/Proyectos/multimedia-rpi/multimedia.c.bak-original-20261211`
+Si algo falla, el código anterior con CAVA está en el commit `025ac0f` de este repositorio.
