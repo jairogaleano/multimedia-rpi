@@ -200,7 +200,9 @@ sudo journalctl -u multimedia.service -f      # logs en vivo
 systemctl --failed                             # verificar 0 units fallidas
 ```
 
-Consumo típico: **~4,3 MB RSS**, ~1,1–1,3 % de un núcleo en reposo, ~2–3 % con música (espectro FFT).
+Consumo medido en producción (RPi 3B, aarch64): **~4,6 MB RSS**, **~2,2 % de un núcleo con música sonando** (espectro FFT drenando `/tmp/mpd.fifo` en tiempo real) y **~1,1–1,3 % en reposo**, 2 hilos, 0 reinicios (`NRestarts=0`). Sin proceso externo de CAVA.
+
+Verificado en vivo 2026-12-26: `multimedia.service` `active (running)`, PID estable, MPD reproduciendo, OLED SSD1306 en `0x3C`, GPIO botones (17/27/5) respondiendo.
 
 ---
 
