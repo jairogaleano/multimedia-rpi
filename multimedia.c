@@ -1127,7 +1127,7 @@ static void oled_draw_bars(OLEDDisplay *d, const int *bars, int num_bars, int as
     int x_start = (d->width - total_w) / 2;
     if (x_start < 0) x_start = 0;
 
-    int max_h = d->height - 3;
+    int max_h = d->height - 4;
     for (int i = 0; i < num_bars; i++) {
         int x = x_start + i * (bar_w + gap);
         int h = (int)lround((double)bars[i] * (double)max_h / (double)ascii_max);
@@ -1483,6 +1483,11 @@ typedef struct {
     bool available;
     char fifo_path[MAX_PATH_LEN];
     double last_fft_ts;
+    uint8_t partial[4];
+    int partial_len;
+    double ring[FFT_SIZE];
+    int ring_pos;
+    int ring_filled;
 } SpectrumAnalyzer;
 
 static void spectrum_init(SpectrumAnalyzer *s, const AppConfig *cfg) {
@@ -1567,7 +1572,7 @@ static void spectrum_update(SpectrumAnalyzer *s) {
 
     /* Abrir FIFO si no está abierto */
     if (s->fifo_fd < 0) {
-        s->fifo_fd = open(s->available ? s->fifo_path : "", O_RDONLY | O_NONBLOCK);
+        s->fifo_fd = open(s->fifo_path, O_RDONLY | O_NONBLOCK);
         if (s->fifo_fd < 0) {
             s->fifo_open = false;
             memset(s->latest_bars, 0, sizeof(s->latest_bars));
@@ -1576,36 +1581,56 @@ static void spectrum_update(SpectrumAnalyzer *s) {
         s->fifo_open = true;
     }
 
-    /* Leer un bloque de PCM: FFT_SIZE muestras estéreo = 2 * FFT_SIZE int16 */
-    int16_t pcm[FFT_SIZE * 2];
-    ssize_t total = 0;
-    while (total < (ssize_t)(FFT_SIZE * 2 * sizeof(int16_t))) {
-        ssize_t r = read(s->fifo_fd, (char *)pcm + total,
-                         (size_t)(FFT_SIZE * 2 * sizeof(int16_t)) - total);
+    /* Drenar todo el PCM disponible (con límite de seguridad) hacia el buffer circular */
+    uint8_t buf[8192];
+    size_t drained = 0;
+    const size_t max_drain = 65536;
+    bool got_data = false;
+
+    while (drained < max_drain) {
+        ssize_t r = read(s->fifo_fd, buf, sizeof(buf));
         if (r < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             /* Error: cerrar y reintentar */
             close(s->fifo_fd);
             s->fifo_fd = -1;
             s->fifo_open = false;
+            s->partial_len = 0;
+            s->ring_pos = 0;
+            s->ring_filled = 0;
             memset(s->latest_bars, 0, sizeof(s->latest_bars));
             return;
         }
         if (r == 0) break;  /* EOF temporal (sin escritor) */
-        total += r;
+
+        got_data = true;
+        drained += (size_t)r;
+
+        /* Decodificar frames estéreo S16_LE respetando límites de 4 bytes */
+        for (ssize_t i = 0; i < r; i++) {
+            s->partial[s->partial_len++] = buf[i];
+            if (s->partial_len == 4) {
+                int16_t ch_l = 0, ch_r = 0;
+                memcpy(&ch_l, s->partial, sizeof(ch_l));
+                memcpy(&ch_r, s->partial + 2, sizeof(ch_r));
+                s->partial_len = 0;
+
+                /* Mezcla mono normalizada a [-1.0, 1.0] */
+                s->ring[s->ring_pos] = ((double)ch_l + (double)ch_r) * 0.5 / 32768.0;
+                s->ring_pos = (s->ring_pos + 1) % FFT_SIZE;
+                if (s->ring_filled < FFT_SIZE) s->ring_filled++;
+            }
+        }
     }
 
-    int samples_read = total / (2 * sizeof(int16_t));
-    if (samples_read < FFT_SIZE) {
-        /* No hay suficientes datos: ceros */
-        memset(s->latest_bars, 0, sizeof(s->latest_bars));
+    if (!got_data || s->ring_filled < FFT_SIZE) {
         return;
     }
 
-    /* Extraer canal izquierdo (primer canal de cada par estéreo) y aplicar ventana */
+    /* Copiar en orden cronológico y aplicar ventana de Hann */
     double samples[FFT_SIZE];
     for (int i = 0; i < FFT_SIZE; i++) {
-        samples[i] = (double)pcm[i * 2];
+        samples[i] = s->ring[(s->ring_pos + i) % FFT_SIZE];
     }
     apply_hann_window(samples, FFT_SIZE);
 
@@ -1617,23 +1642,27 @@ static void spectrum_update(SpectrumAnalyzer *s) {
     }
     fft_radix2(real, imag, FFT_SIZE);
 
-    /* Calcular magnitudes y mapear a barras logarítmicas (40-16000 Hz) */
-    /* Cada bin cubre 44100/1024 ≈ 43.07 Hz.
-       Mapeamos 12 barras en escala logarítmica sobre los bins 1..512 (hasta Nyquist). */
+    /* Calcular magnitudes (normalizadas para ventana de Hann) */
     double mag[FFT_SIZE / 2];
     for (int i = 0; i < FFT_SIZE / 2; i++) {
         mag[i] = sqrt(real[i] * real[i] + imag[i] * imag[i]) / (double)FFT_SIZE;
     }
 
-    /* Rangos de frecuencias para 12 barras (escala logarítmica aproximada) */
-    /* Bin 0 = DC, se ignora. Bin 512 = Nyquist (22050 Hz). */
-    static const double band_lo[] = {40, 60, 90, 130, 190, 280, 410, 600, 880, 1300, 1900, 2800};
-    static const double band_hi[] = {60, 90, 130, 190, 280, 410, 600, 880, 1300, 1900, 2800, 4200};
+    /* Bandas logarítmicas dinámicas (60 Hz - 16000 Hz) */
     double bin_width = 44100.0 / (double)FFT_SIZE;
+    int nb = s->num_bars;
+    if (nb < 1) nb = 1;
+    if (nb > MAX_BARS) nb = MAX_BARS;
 
-    for (int b = 0; b < s->num_bars && b < MAX_BARS; b++) {
-        int start_bin = (int)(band_lo[b] / bin_width);
-        int end_bin = (int)(band_hi[b] / bin_width);
+    const double f_min = 60.0;
+    const double f_max = 16000.0;
+    const double log_ratio = log(f_max / f_min);
+
+    for (int b = 0; b < nb; b++) {
+        double lo = f_min * exp(log_ratio * ((double)b / (double)nb));
+        double hi = f_min * exp(log_ratio * ((double)(b + 1) / (double)nb));
+        int start_bin = (int)floor(lo / bin_width);
+        int end_bin = (int)ceil(hi / bin_width);
         if (start_bin < 1) start_bin = 1;
         if (end_bin > FFT_SIZE / 2) end_bin = FFT_SIZE / 2;
         if (end_bin <= start_bin) end_bin = start_bin + 1;
@@ -1643,17 +1672,24 @@ static void spectrum_update(SpectrumAnalyzer *s) {
             if (mag[i] > peak) peak = mag[i];
         }
 
-        /* Convertir a escala ASCII 0..ascii_max con respuesta logarítmica */
-        double val = peak * 4.0;  /* factor de ganancia */
-        if (val < 0.001) val = 0.001;
+        /* Compensación suave de agudos + escala logarítmica en dB */
+        double tilt = 1.0 + 0.12 * (double)b;
+        double val = peak * 2.0 * tilt;
+        if (val < 1e-6) val = 1e-6;
         double db = 20.0 * log10(val);
-        /* db va de -inf a ~0; mapeamos -60..0 dB a 0..ascii_max */
-        if (db <= -60.0) db = -60.0;
+
+        const double db_floor = -42.0;
+        if (db < db_floor) db = db_floor;
         if (db > 0.0) db = 0.0;
-        int bar = (int)(((db + 60.0) / 60.0) * (double)s->ascii_max);
-        if (bar < 0) bar = 0;
-        if (bar > s->ascii_max) bar = s->ascii_max;
-        s->latest_bars[b] = bar;
+
+        int target = (int)lround(((db - db_floor) / -db_floor) * (double)s->ascii_max);
+        if (target < 0) target = 0;
+        if (target > s->ascii_max) target = s->ascii_max;
+        if (target >= s->latest_bars[b]) {
+            s->latest_bars[b] = target;
+        } else {
+            s->latest_bars[b] = (s->latest_bars[b] * 3 + target) / 4;
+        }
     }
 }
 

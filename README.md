@@ -207,3 +207,32 @@ Consumo típico: **~4,3 MB RSS**, ~1,1–1,3 % de un núcleo en reposo, ~2–3 %
 ## Rollback
 
 Si algo falla, el código anterior con CAVA está en el commit `025ac0f` de este repositorio.
+
+---
+
+## Calibración del visualizador de espectro
+
+La respuesta visual del espectro se ajusta en `spectrum_update()` (`multimedia.c`) en tres parámetros:
+
+| Parámetro | Valor actual | Qué controla |
+|-----------|-------------|--------------|
+| `db_floor` | `-42.0 dB` | Piso de escala. Subirlo (p. ej. `-30`) hace que las partes suaves se vean más bajas; bajarlo (p. ej. `-60`) las hace más altas. |
+| Ganancia | `peak * 2.0` | Ganancia global sobre el pico. Reducir (p. ej. `1.5`) baja toda la pantalla; aumentar (p. ej. `4.0`) la sube. |
+| `tilt` | `1.0 + 0.12 * b` | Compensación progresiva de agudos. `0.0` = plano; `0.25` = más brillo en las barras agudas. |
+
+**Bloque actualizable** (buscar `spectrum_update` en `multimedia.c`):
+
+```c
+double tilt = 1.0 + 0.12 * (double)b;
+double val = peak * 2.0 * tilt;
+if (val < 1e-6) val = 1e-6;
+double db = 20.0 * log10(val);
+
+const double db_floor = -42.0;
+if (db < db_floor) db = db_floor;
+if (db > 0.0) db = 0.0;
+
+int target = (int)lround(((db - db_floor) / -db_floor) * (double)s->ascii_max);
+```
+
+**Por qué ajustar el piso:** en una escala de -60 dB a 0 dB, una pista masterizada moderna fácilmente tiene picos entre -24 dB y -12 dB incluso en pasajes suaves, lo que deja las barras siempre altas. Con `db_floor = -42.0` y ganancia `2.0`, las partes suaves caen a la mitad inferior de la OLED y solo los golpes fuertes o coros suben hasta arriba. Si quieres aún menos altura en agudos, baja `0.12` a `0.06` o `0.0`.
